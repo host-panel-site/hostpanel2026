@@ -274,7 +274,8 @@ export function registerMcp(app, deps) {
       }
       case 'db_list': {
         const r = await api(entry, 'GET', '/api/databases')
-        return r.data
+        const strip = (o) => { if (Array.isArray(o)) return o.map(strip); if (o && typeof o === 'object') { const c = { ...o }; delete c.pass; delete c.password; return c } return o }
+        return strip(r.data)
       }
       case 'db_create': {
         const password = genPassword()
