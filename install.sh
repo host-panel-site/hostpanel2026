@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-18.530"
+INSTALLER_VERSION="2026-12-18.531"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -93,12 +93,19 @@ ask_email() {
       *) die "Invalid email: $CLIENT_EMAIL" ;;
     esac
   fi
+  # Support `curl ... | bash`: stdin is the pipe, so read the email from
+  # the terminal directly when one is available.
+  local read_src="/dev/stdin"
   if [ ! -t 0 ]; then
-    die "Set HOSTPANEL_EMAIL or run interactively"
+    if [ -r /dev/tty ]; then
+      read_src="/dev/tty"
+    else
+      die "Set HOSTPANEL_EMAIL or run interactively"
+    fi
   fi
   local tries=0
   while [ "$tries" -lt 3 ]; do
-    read -r -p "Input your email address: " CLIENT_EMAIL
+    read -r -p "Input your email address: " CLIENT_EMAIL <"$read_src"
     CLIENT_EMAIL="$(printf '%s' "$CLIENT_EMAIL" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
     case "$CLIENT_EMAIL" in
       *@*.*) return 0 ;;
