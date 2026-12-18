@@ -39,13 +39,20 @@ export function registerMcp(app, deps) {
     arr.push(now); rateMap.set(hash, arr); return true
   }
 
+  let planCache = { plan: null, at: 0 }
   async function planOf(username, isAdmin) {
     if (isAdmin) return 'admin'
     if (hpIsMaster()) {
       const u = (getUsers() || []).find(x => x.username === username)
       return u ? (u.plan || 'free') : 'free'
     }
-    try { return (await hpOwnerPlan()) || 'free' } catch (e) { return 'free' }
+    try {
+      const p = await hpOwnerPlan()
+      if (p) { planCache = { plan: p, at: Date.now() }; return p }
+    } catch (e) {}
+    // Tranzitoriu (ex. imediat dupa update): folosim ultimul plan cunoscut max 10 min
+    if (planCache.plan && Date.now() - planCache.at < 600000) return planCache.plan
+    return 'free'
   }
 
   async function resolveBearer(req) {
