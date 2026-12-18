@@ -1,0 +1,294 @@
+// mcp-panel.js — HostPanel MCP v2 (per-panel, integrated)
+// Endpoint: POST /mcp (JSON-RPC 2.0, MCP streamable HTTP subset)
+// Auth: Bearer token generated from the "Integrare Muse" panel page.
+// Tools call the panel's own REST API over loopback with a short-lived
+// session minted for the token's user, so all ownership/permission
+// rules of the panel apply unchanged.
+import fs from 'fs'
+import crypto from 'crypto'
+
+const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
+const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
+const MCP_VERSION = '2.0.0'
+const RATE_LIMIT_PER_MIN = 120
+
+function sha256(s) { return crypto.createHash('sha256').update(String(s)).digest('hex') }
+
+function loadTokens() {
+  try { const d = JSON.parse(fs.readFileSync(TOKENS_FILE, 'utf8')); return Array.isArray(d.tokens) ? d.tokens : [] } catch (e) { return [] }
+}
+function saveTokens(tokens) {
+  const tmp = TOKENS_FILE + '.tmp'
+  fs.writeFileSync(tmp, JSON.stringify({ tokens }, null, 2), { mode: 0o600 })
+  fs.renameSync(tmp, TOKENS_FILE)
+  try { fs.chmodSync(TOKENS_FILE, 0o600) } catch (e) {}
+}
+function audit(entry) {
+  try { fs.appendFileSync(AUDIT_FILE, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n') } catch (e) {}
+}
+
+export function registerMcp(app, deps) {
+  const { auth, tokens, genToken, getUsers, hpIsMaster, hpOwnerPlan, run, SVCS, config } = deps
+  const PANEL_PORT = (config && config.bind_port) || 3000
+  const rateMap = new Map()
+
+  function rateOk(hash) {
+    const now = Date.now()
+    const arr = (rateMap.get(hash) || []).filter(t => now - t < 60000)
+    if (arr.length >= RATE_LIMIT_PER_MIN) { rateMap.set(hash, arr); return false }
+    arr.push(now); rateMap.set(hash, arr); return true
+  }
+
+  async function planOf(username, isAdmin) {
+    if (isAdmin) return 'admin'
+    if (hpIsMaster()) {
+      const u = (getUsers() || []).find(x => x.username === username)
+      return u ? (u.plan || 'free') : 'free'
+    }
+    try { return (await hpOwnerPlan()) || 'free' } catch (e) { return 'free' }
+  }
+
+  async function resolveBearer(req) {
+    const h = String(req.headers['authorization'] || '')
+    const m = h.match(/^Bearer\s+(.+)$/i)
+    if (!m) return null
+    const hash = sha256(m[1].trim())
+    const entry = loadTokens().find(t => t.hash === hash && !t.revoked)
+    if (!entry) return null
+    if (!rateOk(hash)) return { error: 'rate_limited' }
+    const plan = await planOf(entry.username, entry.is_admin)
+    if (!entry.is_admin && plan === 'free') return { error: 'plan_free' }
+    // last_used (throttled write)
+    const now = Date.now()
+    if (!entry._luAt || now - entry._luAt > 60000) {
+      entry._luAt = now
+      const all = loadTokens(); const e2 = all.find(t => t.hash === hash)
+      if (e2) { e2.last_used_at = new Date().toISOString(); saveTokens(all) }
+    }
+    return { entry, plan }
+  }
+
+  function mintSession(entry) {
+    const tok = genToken()
+    if (entry.is_admin) {
+      tokens.set(tok, { createdAt: Date.now(), lastUsed: Date.now(), role: 'admin', username: 'admin', mcp: true })
+    } else if (hpIsMaster()) {
+      const u = (getUsers() || []).find(x => x.username === entry.username)
+      tokens.set(tok, { createdAt: Date.now(), lastUsed: Date.now(), role: 'user', userId: u ? u.id : undefined, username: entry.username, permissions: u ? (u.permissions || {}) : {}, limits: u ? (u.limits || {}) : {}, is_demo: false, mcp: true })
+    } else {
+      tokens.set(tok, { createdAt: Date.now(), lastUsed: Date.now(), role: 'user', username: entry.username, permissions: {}, limits: {}, is_demo: false, mcp: true })
+    }
+    return tok
+  }
+
+  async function api(entry, method, path, body) {
+    const tok = mintSession(entry)
+    try {
+      const r = await fetch('http://127.0.0.1:' + PANEL_PORT + path, {
+        method,
+        headers: { 'x-auth-token': tok, 'Content-Type': 'application/json' },
+        body: body !== undefined ? JSON.stringify(body) : undefined
+      })
+      const text = await r.text()
+      let data; try { data = JSON.parse(text) } catch (e) { data = { raw: text.slice(0, 4000) } }
+      return { status: r.status, data }
+    } finally { tokens.delete(tok) }
+  }
+
+  const LOG_TYPES = { panel: 'panel', nginx: 'nginx', apache: 'nginx', access: 'access', mysql: 'mysql', mariadb: 'mysql', mail: 'mail', auth: 'auth', syslog: 'syslog', system: 'syslog' }
+  const SVC_ALLOW = () => {
+    const base = Array.isArray(SVCS) ? SVCS.slice() : []
+    return base.concat(['nginx', 'mysql', 'mariadb', 'php8.3-fpm', 'php8.2-fpm', 'postfix', 'dovecot', 'fail2ban', 'bind9', 'hostpanel-dns', 'hostpanel-tool-dns-checker', 'hostpanel-tool-speed-test', 'hostpanel-tool-geo-tester', 'hostpanel-tool-site-extractor', 'hostpanel-tool-ranking-checker', 'hostpanel-tool-seo-analyzer', 'hostpanel-tool-uptime-monitor', 'hostpanel-tool-search-proxy', 'hostpanel-tool-site-cloner'])
+  }
+
+  const TOOLS = [
+    { name: 'server_status', level: 'read', description: 'Server overview: CPU, RAM, disk, uptime, OS (from panel stats).', inputSchema: { type: 'object', properties: {} } },
+    { name: 'health_check_all', level: 'read', description: 'Full health check: panel, web server, database, disk space, SSL expiries, core services.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'service_status', level: 'read', description: 'Status of core services (active/inactive/failed). Optional single service name.', inputSchema: { type: 'object', properties: { service: { type: 'string' } } } },
+    { name: 'logs_tail', level: 'read', description: 'Tail a log: panel, nginx, access, mysql, mail, auth, system. lines max 1000.', inputSchema: { type: 'object', properties: { type: { type: 'string' }, lines: { type: 'number' } }, required: ['type'] } },
+    { name: 'site_list', level: 'read', description: 'List domains/sites owned by the panel user, with SSL and PHP info.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'site_get', level: 'read', description: 'Details for one domain.', inputSchema: { type: 'object', properties: { domain: { type: 'string' } }, required: ['domain'] } },
+    { name: 'ssl_status', level: 'read', description: 'SSL status and expiry per domain.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'dns_records', level: 'read', description: 'DNS records for a domain zone.', inputSchema: { type: 'object', properties: { domain: { type: 'string' } }, required: ['domain'] } },
+    { name: 'dns_check', level: 'read', description: 'Live DNS lookup for a domain (A/AAAA/MX/NS/TXT/CNAME).', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, type: { type: 'string' } }, required: ['domain'] } },
+    { name: 'file_list', level: 'read', description: 'List files in a directory under the user web root.', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
+    { name: 'file_read', level: 'read', description: 'Read a text file (max 100 KB returned).', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
+    { name: 'backup_list', level: 'read', description: 'List available backups.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'stats_overview', level: 'read', description: 'Panel statistics overview.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'service_restart', level: 'write', description: 'Restart a core service from the allowlist (never the panel itself). Requires confirm=true.', inputSchema: { type: 'object', properties: { service: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['service', 'confirm'] } },
+    { name: 'file_write', level: 'write', description: 'Write a text file under the user web root. Requires confirm=true.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['path', 'content', 'confirm'] } },
+    { name: 'backup_create', level: 'write', description: 'Create a backup for a domain. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
+    { name: 'ssl_renew', level: 'write', description: 'Renew the SSL certificate for a domain. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } }
+  ]
+
+  async function callTool(entry, name, args) {
+    args = args || {}
+    const tool = TOOLS.find(t => t.name === name)
+    if (!tool) return { error: 'unknown_tool' }
+    if (tool.level === 'write' && args.confirm !== true) return { error: 'confirm_required', hint: 'Re-run with confirm=true to execute this write action.' }
+    switch (name) {
+      case 'server_status': { const r = await api(entry, 'GET', '/api/stats'); return r.data }
+      case 'stats_overview': { const r = await api(entry, 'GET', '/api/stats'); return r.data }
+      case 'site_list': { const r = await api(entry, 'GET', '/api/domains'); return r.data }
+      case 'site_get': {
+        const r = await api(entry, 'GET', '/api/domains')
+        const list = Array.isArray(r.data) ? r.data : (r.data.domains || [])
+        const d = list.find(x => (x.domain || x.name) === args.domain)
+        return d || { error: 'domain_not_found' }
+      }
+      case 'ssl_status': {
+        const r = await api(entry, 'GET', '/api/domains')
+        const list = Array.isArray(r.data) ? r.data : (r.data.domains || [])
+        return list.map(x => ({ domain: x.domain || x.name, ssl: x.ssl || x.ssl_status || null, ssl_expires: x.ssl_expires || x.ssl_expiry || null }))
+      }
+      case 'dns_records': { const r = await api(entry, 'GET', '/api/dns/records/' + encodeURIComponent(args.domain)); return r.data }
+      case 'dns_check': { const r = await api(entry, 'GET', '/api/dns/check?domain=' + encodeURIComponent(args.domain) + '&type=' + encodeURIComponent(args.type || 'A')); return r.data }
+      case 'file_list': { const r = await api(entry, 'GET', '/api/files?path=' + encodeURIComponent(args.path || '')); return r.data }
+      case 'file_read': {
+        const r = await api(entry, 'GET', '/api/files/read?path=' + encodeURIComponent(args.path))
+        if (r.data && typeof r.data.content === 'string' && r.data.content.length > 102400) r.data.content = r.data.content.slice(0, 102400) + '\n[truncated at 100 KB]'
+        return r.data
+      }
+      case 'backup_list': { const r = await api(entry, 'GET', '/api/backups'); return r.data }
+      case 'logs_tail': {
+        const t = LOG_TYPES[String(args.type || '').toLowerCase()]
+        if (!t) return { error: 'unknown_log_type', allowed: Object.keys(LOG_TYPES) }
+        const lines = Math.min(Math.max(parseInt(args.lines) || 100, 1), 1000)
+        const r = await api(entry, 'GET', '/api/logs/' + t + '?lines=' + lines)
+        return r.data
+      }
+      case 'service_status': {
+        const allow = SVC_ALLOW()
+        const list = args.service ? [String(args.service)] : allow
+        const out = {}
+        for (const s of list) {
+          if (!allow.includes(s)) { out[s] = 'not_allowed'; continue }
+          const r = await run('systemctl is-active ' + s + ' 2>/dev/null || true')
+          out[s] = (r.out || 'unknown').trim()
+        }
+        return out
+      }
+      case 'health_check_all': {
+        const out = { panel: 'unknown', disk: null, services: {}, ssl_expiring_30d: [] }
+        try { const r = await fetch('http://127.0.0.1:' + PANEL_PORT + '/'); out.panel = r.ok ? 'ok' : ('http_' + r.status) } catch (e) { out.panel = 'unreachable' }
+        const df = await run("df -h / | tail -1 | awk '{print $5}'")
+        out.disk = { root_used: (df.out || '').trim() }
+        for (const s of ['nginx', 'mysql', 'mariadb']) {
+          const r = await run('systemctl is-active ' + s + ' 2>/dev/null || true')
+          out.services[s] = (r.out || 'unknown').trim()
+        }
+        const r = await api(entry, 'GET', '/api/domains')
+        const list = Array.isArray(r.data) ? r.data : (r.data.domains || [])
+        const soon = Date.now() + 30 * 86400000
+        for (const x of list) {
+          const exp = x.ssl_expires || x.ssl_expiry
+          if (exp && new Date(exp).getTime() < soon) out.ssl_expiring_30d.push({ domain: x.domain || x.name, ssl_expires: exp })
+        }
+        return out
+      }
+      case 'service_restart': {
+        const s = String(args.service || '')
+        if (!SVC_ALLOW().includes(s) || s === 'hostpanel') return { error: 'service_not_allowed' }
+        const r = await api(entry, 'POST', '/api/services/' + encodeURIComponent(s) + '/restart', {})
+        return r.data
+      }
+      case 'file_write': { const r = await api(entry, 'POST', '/api/files/write', { path: args.path, content: args.content }); return r.data }
+      case 'backup_create': { const r = await api(entry, 'POST', '/api/backup', { domain: args.domain }); return r.data }
+      case 'ssl_renew': { const r = await api(entry, 'POST', '/api/domains/' + encodeURIComponent(args.domain) + '/ssl/renew', {}); return r.data }
+      default: return { error: 'not_implemented' }
+    }
+  }
+
+  function rpcResult(id, result) { return { jsonrpc: '2.0', id, result } }
+  function rpcError(id, code, message) { return { jsonrpc: '2.0', id, error: { code, message } } }
+
+  app.post('/mcp', async (req, res) => {
+    const body = req.body || {}
+    const id = body.id !== undefined ? body.id : null
+    const method = body.method || ''
+    if (method.startsWith('notifications/')) return res.status(202).end()
+    const who = await resolveBearer(req)
+    if (!who) return res.status(401).json(rpcError(id, -32001, 'Unauthorized: invalid or missing MCP token'))
+    if (who.error === 'rate_limited') return res.status(429).json(rpcError(id, -32002, 'Rate limited'))
+    if (who.error === 'plan_free') return res.status(403).json(rpcError(id, -32003, 'MCP is available on paid plans'))
+    try {
+      if (method === 'initialize') {
+        return res.json(rpcResult(id, {
+          protocolVersion: (body.params && body.params.protocolVersion) || '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'hostpanel-mcp', version: MCP_VERSION }
+        }))
+      }
+      if (method === 'ping') return res.json(rpcResult(id, {}))
+      if (method === 'tools/list') {
+        return res.json(rpcResult(id, { tools: TOOLS.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) }))
+      }
+      if (method === 'tools/call') {
+        const name = body.params && body.params.name
+        const args = (body.params && body.params.arguments) || {}
+        const t0 = Date.now()
+        const out = await callTool(who.entry, name, args)
+        const isErr = !!(out && out.error)
+        audit({ username: who.entry.username, tool: name, ok: !isErr, ms: Date.now() - t0 })
+        return res.json(rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }], isError: isErr }))
+      }
+      return res.json(rpcError(id, -32601, 'Method not found'))
+    } catch (e) {
+      audit({ username: who.entry.username, tool: method, ok: false, error: String(e && e.message || e).slice(0, 200) })
+      return res.json(rpcResult(id, { content: [{ type: 'text', text: JSON.stringify({ error: 'internal_error' }) }], isError: true }))
+    }
+  })
+  app.get('/mcp', (req, res) => res.status(405).json({ error: 'Use POST /mcp with a Bearer token' }))
+
+  // ---- Panel page APIs (Integrare Muse) ----
+  function sessionPlanOk(req) {
+    if (req.session.role === 'admin') return true
+    if (hpIsMaster()) {
+      const u = (getUsers() || []).find(x => x.username === req.session.username)
+      return u && (u.plan || 'free') !== 'free' && !u.is_demo
+    }
+    return (req.session.plan || 'free') !== 'free'
+  }
+  function myEntry(req) {
+    const username = req.session.role === 'admin' ? 'admin' : req.session.username
+    return loadTokens().find(t => t.username === username && !t.revoked) || null
+  }
+  function endpointOf(req) {
+    const host = req.headers['x-forwarded-host'] || req.headers.host || ''
+    return 'https://' + host + '/mcp'
+  }
+
+  app.get('/api/mcp/status', auth, async (req, res) => {
+    const e = myEntry(req)
+    res.json({ ok: true, endpoint: endpointOf(req), plan_ok: sessionPlanOk(req), has_token: !!e, created_at: e ? e.created_at : null, last_used_at: e ? (e.last_used_at || null) : null, version: MCP_VERSION, tools: TOOLS.length })
+  })
+  app.post('/api/mcp/token', auth, async (req, res) => {
+    if (!sessionPlanOk(req)) return res.status(403).json({ error: 'MCP este disponibil pe planurile platite', upgrade: true })
+    const username = req.session.role === 'admin' ? 'admin' : req.session.username
+    const token = 'hpmcp_' + crypto.randomBytes(32).toString('hex')
+    const all = loadTokens().map(t => (t.username === username ? { ...t, revoked: true } : t))
+    all.push({ id: crypto.randomUUID(), hash: sha256(token), username, is_admin: req.session.role === 'admin', created_at: new Date().toISOString(), last_used_at: null, revoked: false })
+    saveTokens(all)
+    audit({ username, tool: 'token_generate', ok: true })
+    res.json({ ok: true, token, endpoint: endpointOf(req) })
+  })
+  app.delete('/api/mcp/token', auth, async (req, res) => {
+    const username = req.session.role === 'admin' ? 'admin' : req.session.username
+    const all = loadTokens().map(t => (t.username === username ? { ...t, revoked: true } : t))
+    saveTokens(all)
+    audit({ username, tool: 'token_revoke', ok: true })
+    res.json({ ok: true })
+  })
+  app.get('/api/mcp/audit', auth, async (req, res) => {
+    const username = req.session.role === 'admin' ? null : req.session.username
+    let lines = []
+    try { lines = fs.readFileSync(AUDIT_FILE, 'utf8').split('\n').filter(Boolean).slice(-300) } catch (e) {}
+    const out = []
+    for (const l of lines.reverse()) {
+      try { const o = JSON.parse(l); if (!username || o.username === username) out.push(o); if (out.length >= 30) break } catch (e) {}
+    }
+    res.json({ ok: true, entries: out })
+  })
+
+  console.log('[MCP] HostPanel MCP v' + MCP_VERSION + ' activ pe /mcp (' + TOOLS.length + ' unelte)')
+}
