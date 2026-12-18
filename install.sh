@@ -13,6 +13,8 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
+INSTALLER_VERSION="2026-12-18.530"
+
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
 SHA256_URL="${HOSTPANEL_SHA256_URL:-${PACKAGE_URL}.sha256}"
@@ -153,7 +155,7 @@ configure_firewall() {
     warn "ufw not available — skipping firewall setup"
     return 0
   fi
-  log "Configuring firewall (ufw)…"
+  log "Configuring firewall (ufw, deny by default)…"
   ufw default deny incoming >/dev/null 2>&1 || true
   ufw default allow outgoing >/dev/null 2>&1 || true
   ufw allow 22/tcp >/dev/null 2>&1 || true
@@ -166,20 +168,22 @@ configure_firewall() {
   fi
   ufw allow 80/tcp >/dev/null 2>&1 || true
   ufw allow 443/tcp >/dev/null 2>&1 || true
-  ufw allow 8443/tcp >/dev/null 2>&1 || true
-  # Tool-uri panou (protejate cu token): DNS checker, speed, geo, uptime, extractor, ranking, SEO, SiteCloner
-  for tp in 4000 4001 4002 5000 5380 5500 6002 6003 6004 8010; do ufw allow $tp/tcp >/dev/null 2>&1 || true; done
-  ufw allow 53/tcp >/dev/null 2>&1 || true
-  ufw allow 53/udp >/dev/null 2>&1 || true
+  # Panel tools (token-protected; installed locally by the panel for paid plans)
+  for tp in 4000 4001 4002 5000 5500 6002 6003 6004; do ufw allow $tp/tcp >/dev/null 2>&1 || true; done
+  if [ "$ENABLE_BIND" = "1" ]; then
+    ufw allow 53/tcp >/dev/null 2>&1 || true
+    ufw allow 53/udp >/dev/null 2>&1 || true
+  fi
   if [ "$ENABLE_MAIL" = "1" ]; then
     for p in 25 110 143 465 587 993 995; do
       ufw allow "$p/tcp" >/dev/null 2>&1 || true
     done
   fi
+  # NOTE: panel port 3000 binds 127.0.0.1 behind Nginx; 8443 is master-only.
   ufw --force enable >/dev/null 2>&1 || warn "ufw enable failed"
-  # Some kernels miss the IPv6 user chains on first enable; force-reload
-  # reapplies the full ruleset (v4 + v6) so `ufw status` stays healthy.
   bash /lib/ufw/ufw-init force-reload >/dev/null 2>&1 || true
+  systemctl enable fail2ban >/dev/null 2>&1 || true
+  systemctl restart fail2ban || true
   if ufw status 2>/dev/null | head -1 | grep -q "active"; then
     log "Firewall active (ufw)"
   else
@@ -407,28 +411,6 @@ EOF
   fi
 }
 
-configure_firewall() {
-  log "Configuring firewall (deny by default)…"
-  ufw --force reset >/dev/null
-  ufw default deny incoming
-  ufw default allow outgoing
-  ufw allow 22/tcp comment 'SSH'
-  ufw allow 80/tcp comment 'HTTP'
-  ufw allow 443/tcp comment 'HTTPS'
-  if [ "$ENABLE_MAIL" = "1" ]; then
-    ufw allow 25/tcp  comment 'SMTP'
-    ufw allow 587/tcp comment 'SMTP submission'
-    ufw allow 993/tcp comment 'IMAPS'
-    ufw allow 995/tcp comment 'POP3S'
-  fi
-  # NOTE: the panel port ($PANEL_PORT) is bound to 127.0.0.1 and is NOT
-  # opened. Port 8443 is only needed on the MASTER (its API); client
-  # installations serve the API same-origin through Nginx, so 8443 stays
-  # closed here.
-  ufw --force enable
-  systemctl enable fail2ban >/dev/null 2>&1 || true
-  systemctl restart fail2ban || true
-}
 
 harden_ssh_and_mail() {
   # Optional: install a public key passed via HOSTPANEL_SSH_KEY so key-only
@@ -621,6 +603,7 @@ ensure_swap() { # small VPS (RAM < 2 GB): create a 2 GB swap file so MySQL/Node 
 
 cmd_install() {
   require_root; ask_email; detect_os
+  log "HostPanel installer $INSTALLER_VERSION"
   ensure_swap
   local tarball="/tmp/hostpanel-v3.tar.gz"
   download_and_verify_package "$tarball"
@@ -634,6 +617,7 @@ cmd_install() {
   harden_ssh_and_mail
   systemctl start "$SERVICE_NAME"
   health_check || die "Panel failed the health check — see: journalctl -u $SERVICE_NAME"
+  log "Panel tools: downloaded automatically by the panel for paid plans (boot sync + in-panel modal); free plans download nothing"
   register_with_master
   configure_panel_domain
   systemctl restart "$SERVICE_NAME"
