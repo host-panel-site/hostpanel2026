@@ -1,0 +1,63 @@
+async function hpMcpPage(){
+  const en = (localStorage.getItem('hp_lang')==='en');
+  const T = en ? {
+    title:'Connect Muse to your panel', sub:'Muse can check and manage your server through the HostPanel MCP: status, logs, sites, SSL, DNS, files and backups.',
+    endpoint:'Your MCP endpoint', copy:'Copy', token:'Access token', has:'A token is active', none:'No token generated yet',
+    gen:'Generate token', regen:'Regenerate token', revoke:'Revoke token', created:'Created', last:'Last used', never:'never',
+    once:'Copy this token now — it is shown only once. If you lose it, generate a new one.',
+    steps:'How to connect', s1:'1. Generate a token above and copy it.', s2:'2. In Muse, add a custom connector with the endpoint URL and the token (Bearer).', s3:'3. Ask Muse about your server — it can now read status and logs, and act with your confirmation.',
+    audit:'Recent MCP activity', noaudit:'No MCP activity yet.', paid:'MCP is available on paid plans (from 10 EUR/month). Upgrade your plan to connect Muse.',
+    copied:'Copied!', generated:'Token generated', revoked:'Token revoked', tools:'tools available', ok:'ok', err:'error'
+  } : {
+    title:'Conectează Muse la panoul tău', sub:'Muse poate verifica și administra serverul tău prin MCP-ul HostPanel: stare, loguri, site-uri, SSL, DNS, fișiere și backupuri.',
+    endpoint:'Endpoint-ul tău MCP', copy:'Copiază', token:'Token de acces', has:'Un token este activ', none:'Niciun token generat încă',
+    gen:'Generează token', regen:'Regenerează tokenul', revoke:'Revocă tokenul', created:'Creat', last:'Ultima folosire', never:'niciodată',
+    once:'Copiază tokenul acum — se afișează o singură dată. Dacă îl pierzi, generează unul nou.',
+    steps:'Cum te conectezi', s1:'1. Generează un token mai sus și copiază-l.', s2:'2. În Muse, adaugă un conector personalizat cu URL-ul endpoint-ului și tokenul (Bearer).', s3:'3. Întreabă-l pe Muse despre serverul tău — poate citi starea și logurile și acționa cu confirmarea ta.',
+    audit:'Activitate MCP recentă', noaudit:'Nicio activitate MCP încă.', paid:'MCP este disponibil pe planurile plătite (de la 10 €/lună). Treci pe un plan plătit ca să conectezi Muse.',
+    copied:'Copiat!', generated:'Token generat', revoked:'Token revocat', tools:'unelte disponibile', ok:'ok', err:'eroare'
+  };
+  const st = await api('GET','/mcp/status');
+  if(!st || st.error){ return '<div class="card"><p>MCP: '+(st&&st.error?st.error:'—')+'</p></div>'; }
+  let h = '<div class="card"><h3>'+T.title+'</h3><p>'+T.sub+'</p>';
+  h += '<p><b>'+T.endpoint+':</b><br><code id="hp-mcp-endpoint">'+st.endpoint+'</code> <button class="btn btn-primary" onclick="hpMcpCopy(\'hp-mcp-endpoint\')">'+T.copy+'</button></p>';
+  h += '<p>'+st.tools+' '+T.tools+' · MCP v'+st.version+'</p>';
+  if(!st.plan_ok){
+    h += '<p><b>'+T.paid+'</b></p></div>';
+    return h;
+  }
+  h += '<p><b>'+T.token+':</b> '+(st.has_token?T.has:T.none);
+  if(st.has_token) h += '<br>'+T.created+': '+(st.created_at||'—')+' · '+T.last+': '+(st.last_used_at||T.never);
+  h += '</p><p><button class="btn btn-primary" onclick="hpMcpGen()">'+(st.has_token?T.regen:T.gen)+'</button>';
+  if(st.has_token) h += ' <button class="btn" onclick="hpMcpRevoke()">'+T.revoke+'</button>';
+  h += '</p><div id="hp-mcp-newtoken"></div>';
+  h += '<h4>'+T.steps+'</h4><p>'+T.s1+'<br>'+T.s2+'<br>'+T.s3+'</p></div>';
+  const au = await api('GET','/mcp/audit');
+  h += '<div class="card"><h4>'+T.audit+'</h4>';
+  if(au && au.entries && au.entries.length){
+    h += '<table style="width:100%;font-size:13px"><tr><th align="left">Data</th><th align="left">Unealtă</th><th align="left">Stare</th></tr>';
+    for(const e of au.entries){ h += '<tr><td>'+(e.ts||'')+'</td><td>'+(e.tool||'')+'</td><td>'+(e.ok?T.ok:T.err)+'</td></tr>'; }
+    h += '</table>';
+  } else { h += '<p>'+T.noaudit+'</p>'; }
+  h += '</div>';
+  return h;
+}
+function hpMcpCopy(id){
+  const el = document.getElementById(id);
+  const txt = el ? (el.value || el.textContent) : '';
+  if(navigator.clipboard) navigator.clipboard.writeText(txt);
+  toast((localStorage.getItem('hp_lang')==='en')?'Copied!':'Copiat!','ok');
+}
+async function hpMcpGen(){
+  const r = await api('POST','/mcp/token',{});
+  if(!r || !r.token){ toast((r&&r.error)||'Eroare','err'); return; }
+  const en = (localStorage.getItem('hp_lang')==='en');
+  const d = document.getElementById('hp-mcp-newtoken');
+  if(d) d.innerHTML = '<p><b>'+(en?'Copy this token now — it is shown only once.':'Copiază tokenul acum — se afișează o singură dată.')+'</b></p><input id="hp-mcp-token-val" readonly style="width:100%" value="'+r.token+'"> <button class="btn btn-primary" onclick="hpMcpCopy(\'hp-mcp-token-val\')">'+(en?'Copy':'Copiază')+'</button>';
+  toast(en?'Token generated':'Token generat','ok');
+}
+async function hpMcpRevoke(){
+  await api('DELETE','/mcp/token');
+  toast((localStorage.getItem('hp_lang')==='en')?'Token revoked':'Token revocat','ok');
+  navigate('mcp');
+}
