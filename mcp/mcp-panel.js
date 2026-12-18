@@ -9,7 +9,7 @@ import crypto from 'crypto'
 
 const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
 const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
-const MCP_VERSION = '2.0.0'
+const MCP_VERSION = '2.1.0'
 const RATE_LIMIT_PER_MIN = 120
 
 function sha256(s) { return crypto.createHash('sha256').update(String(s)).digest('hex') }
@@ -118,14 +118,25 @@ export function registerMcp(app, deps) {
     { name: 'service_restart', level: 'write', description: 'Restart a core service from the allowlist (never the panel itself). Requires confirm=true.', inputSchema: { type: 'object', properties: { service: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['service', 'confirm'] } },
     { name: 'file_write', level: 'write', description: 'Write a text file under the user web root. Requires confirm=true.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['path', 'content', 'confirm'] } },
     { name: 'backup_create', level: 'write', description: 'Create a backup for a domain. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
-    { name: 'ssl_renew', level: 'write', description: 'Renew the SSL certificate for a domain. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } }
+    { name: 'ssl_renew', level: 'write', description: 'Renew the SSL certificate for a domain. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
+    { name: 'domain_stats', level: 'read', description: 'Traffic/usage statistics for one domain.', inputSchema: { type: 'object', properties: { domain: { type: 'string' } }, required: ['domain'] } },
+    { name: 'dns_zones', level: 'read', description: 'List DNS zones on this server.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'domain_create', level: 'write', description: 'Create a new domain/site on this server (web root, vhost, placeholder page). Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, php: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
+    { name: 'subdomain_create', level: 'write', description: 'Create a subdomain (subdomain label + parent domain). Requires confirm=true.', inputSchema: { type: 'object', properties: { subdomain: { type: 'string' }, domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['subdomain', 'domain', 'confirm'] } },
+    { name: 'domain_php_set', level: 'write', description: 'Set the PHP-FPM version for a domain (e.g. 8.3). Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, version: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'version', 'confirm'] } },
+    { name: 'ssl_issue', level: 'write', description: 'Issue a Let\'s Encrypt SSL certificate for a domain (DNS must point to this server). Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, email: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
+    { name: 'ssl_renew_all', level: 'write', description: 'Renew all SSL certificates on this server (certbot renew). Requires confirm=true.', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } }, required: ['confirm'] } },
+    { name: 'dns_record_add', level: 'write', description: 'Add one DNS record to a domain zone (A, AAAA, CNAME, MX, TXT, NS...). Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, name: { type: 'string' }, type: { type: 'string' }, value: { type: 'string' }, ttl: { type: 'number' }, confirm: { type: 'boolean' } }, required: ['domain', 'name', 'type', 'value', 'confirm'] } },
+    { name: 'dns_record_delete', level: 'write', description: 'Delete DNS record(s) matching name+type (and value if given) from a domain zone. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, name: { type: 'string' }, type: { type: 'string' }, value: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'name', 'type', 'confirm'] } },
+    { name: 'dns_records_set', level: 'write', description: 'Replace ALL DNS records of a domain zone with the given list. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, records: { type: 'array', items: { type: 'object' } }, confirm: { type: 'boolean' } }, required: ['domain', 'records', 'confirm'] } },
+    { name: 'domain_delete', level: 'destructive', description: 'DESTRUCTIVE: delete a domain, its files and DNS zone. An automatic backup is created first. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } }
   ]
 
   async function callTool(entry, name, args) {
     args = args || {}
     const tool = TOOLS.find(t => t.name === name)
     if (!tool) return { error: 'unknown_tool' }
-    if (tool.level === 'write' && args.confirm !== true) return { error: 'confirm_required', hint: 'Re-run with confirm=true to execute this write action.' }
+    if ((tool.level === 'write' || tool.level === 'destructive') && args.confirm !== true) return { error: 'confirm_required', hint: 'Re-run with confirm=true to execute this action.' }
     switch (name) {
       case 'server_status': { const r = await api(entry, 'GET', '/api/stats'); return r.data }
       case 'stats_overview': { const r = await api(entry, 'GET', '/api/stats'); return r.data }
@@ -195,6 +206,34 @@ export function registerMcp(app, deps) {
       case 'file_write': { const r = await api(entry, 'POST', '/api/files/write', { path: args.path, content: args.content }); return r.data }
       case 'backup_create': { const r = await api(entry, 'POST', '/api/backup', { domain: args.domain }); return r.data }
       case 'ssl_renew': { const r = await api(entry, 'POST', '/api/domains/' + encodeURIComponent(args.domain) + '/ssl/renew', {}); return r.data }
+      case 'domain_stats': { const r = await api(entry, 'GET', '/api/stats/domain/' + encodeURIComponent(args.domain)); return r.data }
+      case 'dns_zones': { const r = await api(entry, 'GET', '/api/dns/zones'); return r.data }
+      case 'domain_create': { const r = await api(entry, 'POST', '/api/domains', { domain: args.domain, php: args.php || '8.3' }); return r.data }
+      case 'subdomain_create': { const r = await api(entry, 'POST', '/api/subdomains', { subdomain: args.subdomain, domain: args.domain }); return r.data }
+      case 'domain_php_set': { const r = await api(entry, 'POST', '/api/domains/' + encodeURIComponent(args.domain) + '/php', { version: args.version }); return r.data }
+      case 'ssl_issue': { const r = await api(entry, 'POST', '/api/domains/' + encodeURIComponent(args.domain) + '/ssl', args.email ? { email: args.email } : {}); return r.data }
+      case 'ssl_renew_all': { const r = await api(entry, 'POST', '/api/ssl/renew-all', {}); return r.data }
+      case 'dns_record_add': {
+        const g = await api(entry, 'GET', '/api/dns/records/' + encodeURIComponent(args.domain))
+        const cur = Array.isArray(g.data) ? g.data : (g.data.records || [])
+        cur.push({ name: args.name, type: String(args.type).toUpperCase(), value: args.value, ttl: args.ttl || 3600 })
+        const r = await api(entry, 'POST', '/api/dns/records/' + encodeURIComponent(args.domain), { records: cur })
+        return r.data
+      }
+      case 'dns_record_delete': {
+        const g = await api(entry, 'GET', '/api/dns/records/' + encodeURIComponent(args.domain))
+        const cur = Array.isArray(g.data) ? g.data : (g.data.records || [])
+        const kept = cur.filter(x => !(x.name === args.name && String(x.type).toUpperCase() === String(args.type).toUpperCase() && (args.value === undefined || x.value === args.value)))
+        if (kept.length === cur.length) return { error: 'record_not_found' }
+        const r = await api(entry, 'POST', '/api/dns/records/' + encodeURIComponent(args.domain), { records: kept })
+        return { ...r.data, removed: cur.length - kept.length }
+      }
+      case 'dns_records_set': { const r = await api(entry, 'POST', '/api/dns/records/' + encodeURIComponent(args.domain), { records: args.records }); return r.data }
+      case 'domain_delete': {
+        const b = await api(entry, 'POST', '/api/backup', { domain: args.domain })
+        const r = await api(entry, 'DELETE', '/api/domains/' + encodeURIComponent(args.domain))
+        return { backup: b.data, delete: r.data }
+      }
       default: return { error: 'not_implemented' }
     }
   }
