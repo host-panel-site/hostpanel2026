@@ -9,7 +9,7 @@ import crypto from 'crypto'
 
 const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
 const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
-const MCP_VERSION = '2.5.0'
+const MCP_VERSION = '2.5.1'
 function genPassword() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
   let p = ''
@@ -237,7 +237,8 @@ export function registerMcp(app, deps) {
             return { source: p, monitors: list.map(m => ({ name: m.name || m.url, url: m.url, status: m.status || m.state || (m.up ? 'up' : 'down'), last_check: m.lastCheck || m.last_check || m.checkedAt || null, uptime_percent: m.uptimePercent ?? m.uptime_percent ?? null })) }
           } catch {}
         }
-        return { monitors: [], note: 'Uptime Monitor data not found on this server. Install the tools package from the Tools page first.' }
+        const installed = ['/etc/uptime-monitor/config.json', '/opt/uptime-monitor/server.js', '/opt/hostpanel-tools/uptime-monitor/server.js'].some(f => { try { return fs.existsSync(f) } catch { return false } })
+        return { monitors: [], note: installed ? 'Uptime Monitor is installed but no monitors are configured yet. Add monitors from the Tools page.' : 'Uptime Monitor data not found on this server. Install the tools package from the Tools page first.' }
       }
       case 'site_list': { const r = await api(entry, 'GET', '/api/domains'); return r.data }
       case 'site_get': {
