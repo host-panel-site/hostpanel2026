@@ -112,7 +112,7 @@ install_dependencies() {
   log "Installing system dependencies (Nginx, Node.js 20, PHP-FPM, database, mail, firewall)…"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
-  apt-get install -y ca-certificates curl gnupg openssl ufw fail2ban certbot python3-certbot-nginx nginx dnsutils
+  apt-get install -y ca-certificates curl gnupg openssl ufw fail2ban certbot python3-certbot-nginx nginx dnsutils unzip zip rsync
 
   # Node.js 20 LTS from the NodeSource apt repository (keyring, no curl|bash)
   if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
@@ -302,7 +302,8 @@ Environment=HOST=127.0.0.1
 Environment=PORT=$PANEL_PORT
 Environment=HOSTPANEL_CONFIG_DIR=$CONFIG_DIR
 ExecStart=/usr/bin/node $INSTALL_DIR/server/server.js
-Restart=on-failure
+Restart=always
+RestartSec=2
 RestartSec=5
 # The panel manages system services (Nginx, mail, DNS) and therefore runs
 # as root; exposure is limited by the localhost bind + Nginx reverse proxy.
@@ -333,7 +334,6 @@ server {
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options SAMEORIGIN always;
     add_header Referrer-Policy strict-origin-when-cross-origin always;
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'" always;
 
     # Never serve configuration or secret files
     location ~* (_live_config\.json|_users\.json|config\.json|users\.json|\.env|\.pem|\.key)$ {
