@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-18.531"
+INSTALLER_VERSION="2026-12-18.532"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -337,8 +337,12 @@ deploy_package() { # tarball target_dir
   mv "$src" "$target"
   rm -rf "$staging"
   log "Deployed panel version: $pkg_version"
-  log "Installing Node dependencies (npm ci)…"
-  ( cd "$target/server" && npm ci --omit=dev --no-audit --no-fund )
+  log "Installing Node dependencies…"
+  if [ -f "$target/server/package-lock.json" ]; then
+    ( cd "$target/server" && npm ci --omit=dev --no-audit --no-fund )
+  else
+    ( cd "$target/server" && npm install --omit=dev --no-audit --no-fund )
+  fi
 }
 
 # ---------------- hardened service configuration ----------------
