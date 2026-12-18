@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-18.563"
+INSTALLER_VERSION="2026-12-18.564"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -279,6 +279,12 @@ write_panel_config() {
 }
 EOF
   chmod 600 "$CONFIG_DIR/config.json"
+  # Keep /root/.my.cnf in sync with the same password: panel tools and
+  # mysqldump fall back to it, and a stale copy silently breaks backups.
+  if [ -n "$mysql_pass" ]; then
+    printf '[client]\nuser=root\npassword=%s\n' "$mysql_pass" > /root/.my.cnf
+    chmod 600 /root/.my.cnf
+  fi
 }
 
 # Existing slaves installed before mysql_root_pass was written to
