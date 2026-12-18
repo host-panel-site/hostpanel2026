@@ -133,7 +133,8 @@ export function registerMcp(app, deps) {
     { name: 'domain_php_set', level: 'write', description: 'Set the PHP-FPM version for a domain (e.g. 8.3). Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, version: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'version', 'confirm'] } },
     { name: 'ssl_issue', level: 'write', description: 'Issue a Let\'s Encrypt SSL certificate for a domain (DNS must point to this server). Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, email: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
     { name: 'ssl_renew_all', level: 'write', description: 'Renew all SSL certificates on this server (certbot renew). Requires confirm=true.', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } }, required: ['confirm'] } },
-    { name: 'dns_record_add', level: 'write', description: 'Add one DNS record to a domain zone (A, AAAA, CNAME, MX, TXT, NS...). Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, name: { type: 'string' }, type: { type: 'string' }, value: { type: 'string' }, ttl: { type: 'number' }, confirm: { type: 'boolean' } }, required: ['domain', 'name', 'type', 'value', 'confirm'] } },
+    { name: 'dns_zone_create', level: 'write', description: 'Create a DNS zone for a domain (with DKIM). ip defaults to the server IP. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, ip: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
+    { name: 'dns_record_add', level: 'write', description: 'Add one DNS record to a domain zone (A, AAAA, CNAME, MX, TXT, NS...). Creates the zone automatically if missing. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, name: { type: 'string' }, type: { type: 'string' }, value: { type: 'string' }, ttl: { type: 'number' }, confirm: { type: 'boolean' } }, required: ['domain', 'name', 'type', 'value', 'confirm'] } },
     { name: 'dns_record_delete', level: 'write', description: 'Delete DNS record(s) matching name+type (and value if given) from a domain zone. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, name: { type: 'string' }, type: { type: 'string' }, value: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'name', 'type', 'confirm'] } },
     { name: 'dns_records_set', level: 'write', description: 'Replace ALL DNS records of a domain zone with the given list. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, records: { type: 'array', items: { type: 'object' } }, confirm: { type: 'boolean' } }, required: ['domain', 'records', 'confirm'] } },
     { name: 'domain_delete', level: 'destructive', description: 'DESTRUCTIVE: delete a domain, its files and DNS zone. An automatic backup is created first. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } }
@@ -220,11 +221,23 @@ export function registerMcp(app, deps) {
       case 'domain_php_set': { const r = await api(entry, 'POST', '/api/domains/' + encodeURIComponent(args.domain) + '/php', { version: args.version }); return r.data }
       case 'ssl_issue': { const r = await api(entry, 'POST', '/api/domains/' + encodeURIComponent(args.domain) + '/ssl', args.email ? { email: args.email } : {}); return r.data }
       case 'ssl_renew_all': { const r = await api(entry, 'POST', '/api/ssl/renew-all', {}); return r.data }
+      case 'dns_zone_create': {
+        let ip = args.ip
+        if (!ip) { const r0 = await run("hostname -I | awk '{print $1}'"); ip = (r0.out || '').trim() }
+        const r = await api(entry, 'POST', '/api/dns/zones', { domain: args.domain, ip })
+        return r.data
+      }
       case 'dns_record_add': {
         const g = await api(entry, 'GET', '/api/dns/records/' + encodeURIComponent(args.domain))
         const cur = Array.isArray(g.data) ? g.data : (g.data.records || [])
         cur.push({ name: args.name, type: String(args.type).toUpperCase(), value: args.value, ttl: args.ttl || 3600 })
-        const r = await api(entry, 'POST', '/api/dns/records/' + encodeURIComponent(args.domain), { records: cur })
+        let r = await api(entry, 'POST', '/api/dns/records/' + encodeURIComponent(args.domain), { records: cur })
+        if (r.data && r.data.error === 'Zona negasita') {
+          const r0 = await run("hostname -I | awk '{print $1}'")
+          await api(entry, 'POST', '/api/dns/zones', { domain: args.domain, ip: (r0.out || '').trim() })
+          r = await api(entry, 'POST', '/api/dns/records/' + encodeURIComponent(args.domain), { records: cur })
+          return { ...r.data, zone_created: true }
+        }
         return r.data
       }
       case 'dns_record_delete': {
