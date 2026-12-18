@@ -171,8 +171,8 @@ export function registerMcp(app, deps) {
     { name: 'admin_installation_activate', level: 'admin', description: 'MASTER ADMIN: activate a pending installation request by id. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['id', 'confirm'] } },
     { name: 'admin_installation_revoke', level: 'admin', description: 'MASTER ADMIN: revoke an installation by id. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['id', 'confirm'] } },
     { name: 'admin_users', level: 'admin', description: 'MASTER ADMIN: list panel users (plans, limits, expiry). Secrets are stripped.', inputSchema: { type: 'object', properties: {} } },
-    { name: 'admin_user_plan_set', level: 'admin', description: 'MASTER ADMIN: set a user plan (free, beginner, starter, advanced, business, enterprise). Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'number' }, plan: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['id', 'plan', 'confirm'] } },
-    { name: 'admin_user_set_active', level: 'admin', description: 'MASTER ADMIN: activate or deactivate a user account. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'number' }, active: { type: 'boolean' }, confirm: { type: 'boolean' } }, required: ['id', 'active', 'confirm'] } },
+    { name: 'admin_user_plan_set', level: 'admin', description: 'MASTER ADMIN: set a user plan (free, beginner, starter, advanced, business, enterprise). id from admin_users. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, plan: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['id', 'plan', 'confirm'] } },
+    { name: 'admin_user_set_active', level: 'admin', description: 'MASTER ADMIN: activate or deactivate a user account. id from admin_users. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, active: { type: 'boolean' }, confirm: { type: 'boolean' } }, required: ['id', 'active', 'confirm'] } },
     { name: 'admin_publish_status', level: 'admin', description: 'MASTER ADMIN: current published version status.', inputSchema: { type: 'object', properties: {} } },
     { name: 'admin_publish_version', level: 'admin', description: 'MASTER ADMIN: publish a new panel version from the master files. Requires confirm=true.', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } }, required: ['confirm'] } }
   ]
@@ -433,11 +433,11 @@ export function registerMcp(app, deps) {
         return strip(r.data)
       }
       case 'admin_user_plan_set': {
-        const r = await api(entry, 'PUT', '/api/users/' + parseInt(args.id, 10), { plan: args.plan })
+        const r = await api(entry, 'PUT', '/api/users/' + encodeURIComponent(args.id), { plan: args.plan })
         return r.data
       }
       case 'admin_user_set_active': {
-        const r = await api(entry, 'PUT', '/api/users/' + parseInt(args.id, 10), { active: args.active === true })
+        const r = await api(entry, 'PUT', '/api/users/' + encodeURIComponent(args.id), { active: args.active === true })
         return r.data
       }
       case 'admin_publish_status': {
