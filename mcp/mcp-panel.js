@@ -228,7 +228,7 @@ export function registerMcp(app, deps) {
         return { url, final_url: res.url, status: res.status, score, title, description, canonical, robots, h1_count: h1, h2_count: h2, images: imgs.length, images_with_alt: imgsAlt, checks }
       }
       case 'uptime_status': {
-        const candidates = ['/opt/uptime-monitor/data.json', '/opt/hostpanel-tools/uptime-monitor/data.json']
+        const candidates = ['/etc/uptime-monitor/data.json', '/opt/uptime-monitor/data.json', '/opt/hostpanel-tools/uptime-monitor/data.json']
         for (const p of candidates) {
           try {
             const raw = fs.readFileSync(p, 'utf8')
