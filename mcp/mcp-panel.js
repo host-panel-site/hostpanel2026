@@ -9,7 +9,7 @@ import crypto from 'crypto'
 
 const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
 const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
-const MCP_VERSION = '2.3.0'
+const MCP_VERSION = '2.4.0'
 function genPassword() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
   let p = ''
@@ -165,14 +165,24 @@ export function registerMcp(app, deps) {
     { name: 'ftp_list', level: 'read', description: 'List FTP accounts.', inputSchema: { type: 'object', properties: {} } },
     { name: 'ftp_create', level: 'write', description: 'Create an FTP account for a domain. A strong password is generated and returned ONCE. Requires confirm=true.', inputSchema: { type: 'object', properties: { username: { type: 'string' }, domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['username', 'domain', 'confirm'] } },
     { name: 'ftp_password_reset', level: 'write', description: 'Reset an FTP account password. The new password is returned ONCE. Requires confirm=true.', inputSchema: { type: 'object', properties: { username: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['username', 'confirm'] } },
-    { name: 'ftp_delete', level: 'destructive', description: 'Delete an FTP account. Requires confirm=true.', inputSchema: { type: 'object', properties: { username: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['username', 'confirm'] } }
+    { name: 'ftp_delete', level: 'destructive', description: 'Delete an FTP account. Requires confirm=true.', inputSchema: { type: 'object', properties: { username: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['username', 'confirm'] } },
+    { name: 'admin_installations', level: 'admin', description: 'MASTER ADMIN: list panel installations (slaves).', inputSchema: { type: 'object', properties: {} } },
+    { name: 'admin_installation_requests', level: 'admin', description: 'MASTER ADMIN: list pending installation activation requests.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'admin_installation_activate', level: 'admin', description: 'MASTER ADMIN: activate a pending installation request by id. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['id', 'confirm'] } },
+    { name: 'admin_installation_revoke', level: 'admin', description: 'MASTER ADMIN: revoke an installation by id. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['id', 'confirm'] } },
+    { name: 'admin_users', level: 'admin', description: 'MASTER ADMIN: list panel users (plans, limits, expiry). Secrets are stripped.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'admin_user_plan_set', level: 'admin', description: 'MASTER ADMIN: set a user plan (free, beginner, starter, advanced, business, enterprise). Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'number' }, plan: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['id', 'plan', 'confirm'] } },
+    { name: 'admin_user_set_active', level: 'admin', description: 'MASTER ADMIN: activate or deactivate a user account. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'number' }, active: { type: 'boolean' }, confirm: { type: 'boolean' } }, required: ['id', 'active', 'confirm'] } },
+    { name: 'admin_publish_status', level: 'admin', description: 'MASTER ADMIN: current published version status.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'admin_publish_version', level: 'admin', description: 'MASTER ADMIN: publish a new panel version from the master files. Requires confirm=true.', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } }, required: ['confirm'] } }
   ]
 
   async function callTool(entry, name, args) {
     args = args || {}
     const tool = TOOLS.find(t => t.name === name)
     if (!tool) return { error: 'unknown_tool' }
-    if ((tool.level === 'write' || tool.level === 'destructive') && args.confirm !== true) return { error: 'confirm_required', hint: 'Re-run with confirm=true to execute this action.' }
+    if (tool.level === 'admin' && !(entry.is_admin && hpIsMaster())) return { error: 'admin_only', hint: 'Uneltele admin merg doar pe master, cu token de administrator.' }
+    if ((tool.level === 'write' || tool.level === 'destructive' || tool.level === 'admin') && tool.inputSchema.required && tool.inputSchema.required.includes('confirm') && args.confirm !== true) return { error: 'confirm_required', hint: 'Re-run with confirm=true to execute this action.' }
     switch (name) {
       case 'server_status': { const r = await api(entry, 'GET', '/api/stats'); return r.data }
       case 'stats_overview': { const r = await api(entry, 'GET', '/api/stats'); return r.data }
@@ -401,6 +411,43 @@ export function registerMcp(app, deps) {
         const r = await api(entry, 'DELETE', '/api/ftp/' + encodeURIComponent(args.username))
         return r.data
       }
+      case 'admin_installations': {
+        const r = await api(entry, 'GET', '/api/admin/installations')
+        return r.data
+      }
+      case 'admin_installation_requests': {
+        const r = await api(entry, 'GET', '/api/admin/installation-requests')
+        return r.data
+      }
+      case 'admin_installation_activate': {
+        const r = await api(entry, 'POST', '/api/admin/installation-requests/' + encodeURIComponent(args.id) + '/activate', {})
+        return r.data
+      }
+      case 'admin_installation_revoke': {
+        const r = await api(entry, 'POST', '/api/admin/installations/' + encodeURIComponent(args.id) + '/revoke', {})
+        return r.data
+      }
+      case 'admin_users': {
+        const r = await api(entry, 'GET', '/api/users')
+        const strip = (o) => { if (Array.isArray(o)) return o.map(strip); if (o && typeof o === 'object') { const c = { ...o }; delete c.password; delete c.password_hash; delete c.pass; delete c.totp_secret; delete c.twofa_secret; return c } return o }
+        return strip(r.data)
+      }
+      case 'admin_user_plan_set': {
+        const r = await api(entry, 'PUT', '/api/users/' + parseInt(args.id, 10), { plan: args.plan })
+        return r.data
+      }
+      case 'admin_user_set_active': {
+        const r = await api(entry, 'PUT', '/api/users/' + parseInt(args.id, 10), { active: args.active === true })
+        return r.data
+      }
+      case 'admin_publish_status': {
+        const r = await api(entry, 'GET', '/api/admin/publish-status')
+        return r.data
+      }
+      case 'admin_publish_version': {
+        const r = await api(entry, 'POST', '/api/admin/publish-version', {})
+        return r.data
+      }
       default: return { error: 'not_implemented' }
     }
   }
@@ -427,7 +474,8 @@ export function registerMcp(app, deps) {
       }
       if (method === 'ping') return res.json(rpcResult(id, {}))
       if (method === 'tools/list') {
-        return res.json(rpcResult(id, { tools: TOOLS.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) }))
+        const visible = TOOLS.filter(t => t.level !== 'admin' || (who.entry.is_admin && hpIsMaster()))
+        return res.json(rpcResult(id, { tools: visible.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) }))
       }
       if (method === 'tools/call') {
         const name = body.params && body.params.name
