@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-18.561"
+INSTALLER_VERSION="2026-12-18.562"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
