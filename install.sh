@@ -142,6 +142,47 @@ install_dependencies() {
   fi
 
   ensure_php_fpm
+  configure_firewall
+}
+
+# Firewall (ufw): default-deny incoming with the panel's public ports
+# allowed. Keeps SSH (incl. the port of the current session), web,
+# panel, DNS and mail reachable; everything else stays closed.
+configure_firewall() {
+  if ! command -v ufw >/dev/null 2>&1; then
+    warn "ufw not available — skipping firewall setup"
+    return 0
+  fi
+  log "Configuring firewall (ufw)…"
+  ufw default deny incoming >/dev/null 2>&1 || true
+  ufw default allow outgoing >/dev/null 2>&1 || true
+  ufw allow 22/tcp >/dev/null 2>&1 || true
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    local ssh_port
+    ssh_port="$(echo "$SSH_CONNECTION" | awk '{print $4}')"
+    if [ -n "$ssh_port" ] && [ "$ssh_port" != "22" ]; then
+      ufw allow "$ssh_port/tcp" >/dev/null 2>&1 || true
+    fi
+  fi
+  ufw allow 80/tcp >/dev/null 2>&1 || true
+  ufw allow 443/tcp >/dev/null 2>&1 || true
+  ufw allow 8443/tcp >/dev/null 2>&1 || true
+  ufw allow 53/tcp >/dev/null 2>&1 || true
+  ufw allow 53/udp >/dev/null 2>&1 || true
+  if [ "$ENABLE_MAIL" = "1" ]; then
+    for p in 25 110 143 465 587 993 995; do
+      ufw allow "$p/tcp" >/dev/null 2>&1 || true
+    done
+  fi
+  ufw --force enable >/dev/null 2>&1 || warn "ufw enable failed"
+  # Some kernels miss the IPv6 user chains on first enable; force-reload
+  # reapplies the full ruleset (v4 + v6) so `ufw status` stays healthy.
+  bash /lib/ufw/ufw-init force-reload >/dev/null 2>&1 || true
+  if ufw status 2>/dev/null | head -1 | grep -q "active"; then
+    log "Firewall active (ufw)"
+  else
+    warn "Firewall status could not be confirmed — check: ufw status"
+  fi
 }
 
 # PHP-FPM for client sites (WordPress/PHP) — distro default version
