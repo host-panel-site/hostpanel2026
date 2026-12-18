@@ -195,4 +195,5 @@ const resp = await fetch('https://api.resend.com/emails', {
 const out = await resp.text()
 console.log('RESEND', resp.status, out.slice(0, 200))
 console.log('SCOR', score, passed + '/' + checks.length)
+for (const c of failed) console.log('PICAT:', c.group, '|', c.name, '|', c.detail)
 if (!resp.ok) process.exit(1)
