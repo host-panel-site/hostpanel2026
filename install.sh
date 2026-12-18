@@ -167,6 +167,8 @@ configure_firewall() {
   ufw allow 80/tcp >/dev/null 2>&1 || true
   ufw allow 443/tcp >/dev/null 2>&1 || true
   ufw allow 8443/tcp >/dev/null 2>&1 || true
+  # Tool-uri panou (protejate cu token): DNS checker, speed, geo, uptime, extractor, ranking, SEO, SiteCloner
+  for tp in 4000 4001 4002 5000 5380 5500 6002 6003 6004 8010; do ufw allow $tp/tcp >/dev/null 2>&1 || true; done
   ufw allow 53/tcp >/dev/null 2>&1 || true
   ufw allow 53/udp >/dev/null 2>&1 || true
   if [ "$ENABLE_MAIL" = "1" ]; then
