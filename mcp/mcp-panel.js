@@ -9,7 +9,7 @@ import crypto from 'crypto'
 
 const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
 const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
-const MCP_VERSION = '2.5.1'
+const MCP_VERSION = '2.5.2'
 function genPassword() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
   let p = ''
@@ -250,7 +250,12 @@ export function registerMcp(app, deps) {
       case 'ssl_status': {
         const r = await api(entry, 'GET', '/api/domains')
         const list = Array.isArray(r.data) ? r.data : (r.data.domains || [])
-        return list.map(x => ({ domain: x.domain || x.name, ssl: x.ssl || x.ssl_status || null, ssl_expires: x.ssl_expires || x.ssl_expiry || null }))
+        return list.map(x => {
+          const exp = x.sslExpiry || x.ssl_expires || x.ssl_expiry || null
+          let days = null
+          if (exp) { const t = Date.parse(exp); if (!Number.isNaN(t)) days = Math.floor((t - Date.now()) / 86400000) }
+          return { domain: x.domain || x.name, ssl: (x.hasSSL !== undefined ? x.hasSSL : (x.ssl || x.ssl_status || null)), ssl_expires: exp, days_left: days }
+        }).sort((a, b) => (a.days_left === null ? 9999 : a.days_left) - (b.days_left === null ? 9999 : b.days_left))
       }
       case 'dns_records': { const r = await api(entry, 'GET', '/api/dns/records/' + encodeURIComponent(args.domain)); return r.data }
       case 'dns_check': { const r = await api(entry, 'GET', '/api/dns/check?domain=' + encodeURIComponent(args.domain) + '&type=' + encodeURIComponent(args.type || 'A')); return r.data }
