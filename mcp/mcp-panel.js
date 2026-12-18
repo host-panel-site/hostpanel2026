@@ -9,7 +9,7 @@ import crypto from 'crypto'
 
 const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
 const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
-const MCP_VERSION = '2.5.2'
+const MCP_VERSION = '2.6.0'
 function genPassword() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
   let p = ''
@@ -177,7 +177,11 @@ export function registerMcp(app, deps) {
     { name: 'admin_user_plan_set', level: 'admin', description: 'MASTER ADMIN: set a user plan (free, beginner, starter, advanced, business, enterprise). id from admin_users. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, plan: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['id', 'plan', 'confirm'] } },
     { name: 'admin_user_set_active', level: 'admin', description: 'MASTER ADMIN: activate or deactivate a user account. id from admin_users. Requires confirm=true.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, active: { type: 'boolean' }, confirm: { type: 'boolean' } }, required: ['id', 'active', 'confirm'] } },
     { name: 'admin_publish_status', level: 'admin', description: 'MASTER ADMIN: current published version status.', inputSchema: { type: 'object', properties: {} } },
-    { name: 'admin_publish_version', level: 'admin', description: 'MASTER ADMIN: publish a new panel version from the master files. Requires confirm=true.', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } }, required: ['confirm'] } }
+    { name: 'admin_publish_version', level: 'admin', description: 'MASTER ADMIN: publish a new panel version from the master files. Requires confirm=true.', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } }, required: ['confirm'] } },
+    { name: 'server_file_read', level: 'admin', description: 'MASTER ADMIN: read a server file from the allowlisted HostPanel/tool directories (never secrets).', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
+    { name: 'server_file_write', level: 'admin', description: 'MASTER ADMIN: write a server file in allowlisted HostPanel/tool directories. Automatic backup first; JS syntax checked before replacing. Requires confirm=true.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['path', 'content', 'confirm'] } },
+    { name: 'server_file_delete', level: 'admin', description: 'MASTER ADMIN: delete a server file from allowlisted directories (trash copy kept). Requires confirm=true.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['path', 'confirm'] } },
+    { name: 'pm2_restart', level: 'admin', description: 'MASTER ADMIN: restart a PM2 app by name (never the panel itself). Requires confirm=true.', inputSchema: { type: 'object', properties: { app: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['app', 'confirm'] } }
   ]
 
   async function callTool(entry, name, args) {
@@ -407,8 +411,8 @@ export function registerMcp(app, deps) {
         const command = String(args.command || '').trim()
         if (!/^[\d\*\/,\- ]+$/.test(schedule) || schedule.split(/\s+/).length !== 5) return { error: 'invalid_schedule', hint: 'Format: 5 campuri cron, ex. "0 3 * * *"' }
         if (/[;|&`$><\n\r]/.test(command)) return { error: 'command_not_allowed', hint: 'Fara operatori shell (; | & ` $ > <)' }
-        const okCmd = /^(php|php8\.\d)\s+\/var\/www\/[^\s]+\.php(\s|$)/.test(command) || /^curl\s+(-[a-zA-Z]+\s+)*https:\/\/[^\s]+$/.test(command) || /^wp\s+.*--path=\/var\/www\//.test(command)
-        if (!okCmd) return { error: 'command_not_allowed', hint: 'Forme permise: php /var/www/.../*.php, curl https://..., wp ... --path=/var/www/...' }
+        const okCmd = /^node \/opt\/hostpanel\/tools\/[\w.-]+\.js$/.test(command) || /^(php|php8\.\d)\s+\/var\/www\/[^\s]+\.php(\s|$)/.test(command) || /^curl\s+(-[a-zA-Z]+\s+)*https:\/\/[^\s]+$/.test(command) || /^wp\s+.*--path=\/var\/www\//.test(command)
+        if (!okCmd) return { error: 'command_not_allowed', hint: 'Forme permise: php /var/www/.../*.php, curl https://..., wp ... --path=/var/www/..., node /opt/hostpanel/tools/*.js' }
         const r = await api(entry, 'POST', '/api/cron', { schedule, command })
         return r.data
       }
@@ -506,6 +510,47 @@ export function registerMcp(app, deps) {
       case 'admin_publish_version': {
         const r = await api(entry, 'POST', '/api/admin/publish-version', {})
         return r.data
+      }
+      case 'server_file_read': case 'server_file_write': case 'server_file_delete': {
+        const SERVER_DIRS = ['/opt/hostpanel/server/', '/opt/hostpanel/client/', '/opt/hostpanel/tools/', '/opt/hostpanel-dns/', '/opt/hostpanel-tools/', '/opt/dns-checker/', '/opt/speed-test/', '/opt/geo-tester/', '/opt/site-extractor/', '/opt/ranking-checker/', '/opt/seo-analyzer/', '/opt/uptime-monitor/', '/opt/search-proxy/', '/opt/site-cloner/', '/etc/cron.d/', '/usr/local/bin/']
+        const DENY = /(token|secret|\.env$|identity|\.pem$|\.key$|config\.json$|users\.json$|stripe)/i
+        const fp = String(args.path || '')
+        const norm = fp.replace(/\/+/g, '/')
+        if (!SERVER_DIRS.some(d => norm.startsWith(d)) || norm.includes('..') || DENY.test(norm)) return { error: 'path_not_allowed' }
+        if (name === 'server_file_read') {
+          try { const c = fs.readFileSync(norm, 'utf8'); return { path: norm, content: c.slice(0, 120000), truncated: c.length > 120000 } } catch (e) { return { error: 'read_failed', detail: e.message } }
+        }
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+        const backupDir = '/opt/hostpanel/backups'
+        try { fs.mkdirSync(backupDir, { recursive: true }) } catch {}
+        const base = norm.split('/').pop()
+        let backup = null
+        if (fs.existsSync(norm)) { backup = backupDir + '/mcp-' + stamp + '-' + base; try { fs.copyFileSync(norm, backup) } catch (e) { return { error: 'backup_failed', detail: e.message } } }
+        if (name === 'server_file_delete') {
+          try { fs.unlinkSync(norm); return { ok: true, deleted: norm, backup } } catch (e) { return { error: 'delete_failed', detail: e.message } }
+        }
+        const content = String(args.content ?? '')
+        if (norm.endsWith('.js')) {
+          const tmp = '/tmp/mcp-check-' + stamp + '.js'
+          try { fs.writeFileSync(tmp, content); await run('node --check ' + tmp, 20000) } catch (e) { try { fs.unlinkSync(tmp) } catch {} ; return { error: 'syntax_error', detail: String(e.message || e).slice(0, 400) } }
+          try { fs.unlinkSync(tmp) } catch {}
+        }
+        if (norm.endsWith('.sh')) {
+          const tmp = '/tmp/mcp-check-' + stamp + '.sh'
+          try { fs.writeFileSync(tmp, content); await run('bash -n ' + tmp, 20000) } catch (e) { try { fs.unlinkSync(tmp) } catch {} ; return { error: 'syntax_error', detail: String(e.message || e).slice(0, 400) } }
+          try { fs.unlinkSync(tmp) } catch {}
+        }
+        try { fs.writeFileSync(norm, content); return { ok: true, written: norm, bytes: content.length, backup } } catch (e) { return { error: 'write_failed', detail: e.message } }
+      }
+      case 'pm2_restart': {
+        const app = String(args.app || '')
+        if (!/^[a-zA-Z0-9_.-]+$/.test(app) || app === 'hostpanel') return { error: 'app_not_allowed' }
+        try {
+          const list = JSON.parse((await run('pm2 jlist', 20000)).out || '[]')
+          if (!list.some(a => a.name === app)) return { error: 'app_not_found' }
+          const r = await run('pm2 restart ' + app, 60000)
+          return { ok: true, app, out: String(r.out || '').slice(0, 300) }
+        } catch (e) { return { error: 'restart_failed', detail: String(e.message || e).slice(0, 300) } }
       }
       default: return { error: 'not_implemented' }
     }
