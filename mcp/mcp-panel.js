@@ -9,7 +9,14 @@ import crypto from 'crypto'
 
 const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
 const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
-const MCP_VERSION = '2.1.0'
+const MCP_VERSION = '2.2.0'
+function genPassword() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
+  let p = ''
+  const bytes = crypto.randomBytes(20)
+  for (let i = 0; i < 20; i++) p += chars[bytes[i] % chars.length]
+  return p + '!'
+}
 const RATE_LIMIT_PER_MIN = 120
 
 function sha256(s) { return crypto.createHash('sha256').update(String(s)).digest('hex') }
@@ -137,7 +144,18 @@ export function registerMcp(app, deps) {
     { name: 'dns_record_add', level: 'write', description: 'Add one DNS record to a domain zone (A, AAAA, CNAME, MX, TXT, NS...). Creates the zone automatically if missing. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, name: { type: 'string' }, type: { type: 'string' }, value: { type: 'string' }, ttl: { type: 'number' }, confirm: { type: 'boolean' } }, required: ['domain', 'name', 'type', 'value', 'confirm'] } },
     { name: 'dns_record_delete', level: 'write', description: 'Delete DNS record(s) matching name+type (and value if given) from a domain zone. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, name: { type: 'string' }, type: { type: 'string' }, value: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'name', 'type', 'confirm'] } },
     { name: 'dns_records_set', level: 'write', description: 'Replace ALL DNS records of a domain zone with the given list. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, records: { type: 'array', items: { type: 'object' } }, confirm: { type: 'boolean' } }, required: ['domain', 'records', 'confirm'] } },
-    { name: 'domain_delete', level: 'destructive', description: 'DESTRUCTIVE: delete a domain, its files and DNS zone. An automatic backup is created first. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } }
+    { name: 'domain_delete', level: 'destructive', description: 'DESTRUCTIVE: delete a domain, its files and DNS zone. An automatic backup is created first. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
+    { name: 'db_list', level: 'read', description: 'List MySQL databases.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'db_create', level: 'write', description: 'Create a MySQL database and user. A strong password is generated and returned ONCE in the result. Requires confirm=true.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, user: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['name', 'confirm'] } },
+    { name: 'db_password_reset', level: 'write', description: 'Reset a database user password (user from db_list). The new password is returned ONCE. Requires confirm=true.', inputSchema: { type: 'object', properties: { user: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['user', 'confirm'] } },
+    { name: 'db_delete', level: 'destructive', description: 'Delete a database. A mysqldump backup is saved automatically first. Requires confirm=true.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['name', 'confirm'] } },
+    { name: 'email_list', level: 'read', description: 'List email accounts.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'email_create', level: 'write', description: 'Create an email account on an owned domain. A strong password is generated and returned ONCE. Requires confirm=true.', inputSchema: { type: 'object', properties: { email: { type: 'string' }, quota: { type: 'number' }, confirm: { type: 'boolean' } }, required: ['email', 'confirm'] } },
+    { name: 'email_password_reset', level: 'write', description: 'Reset an email account password. The new password is returned ONCE. Requires confirm=true.', inputSchema: { type: 'object', properties: { email: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['email', 'confirm'] } },
+    { name: 'email_delete', level: 'destructive', description: 'Delete an email account. Requires confirm=true.', inputSchema: { type: 'object', properties: { email: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['email', 'confirm'] } },
+    { name: 'cron_list', level: 'read', description: 'List cron jobs (index, schedule, command). System jobs are marked.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'cron_create', level: 'write', description: 'Create a cron job. Commands are restricted to safe forms (php/curl/wp on /var/www paths, no shell operators). Requires confirm=true.', inputSchema: { type: 'object', properties: { schedule: { type: 'string' }, command: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['schedule', 'command', 'confirm'] } },
+    { name: 'cron_delete', level: 'destructive', description: 'Delete a cron job by its index from cron_list. System jobs cannot be deleted. Requires confirm=true.', inputSchema: { type: 'object', properties: { index: { type: 'number' }, confirm: { type: 'boolean' } }, required: ['index', 'confirm'] } }
   ]
 
   async function callTool(entry, name, args) {
@@ -253,6 +271,70 @@ export function registerMcp(app, deps) {
         const b = await api(entry, 'POST', '/api/backup', { domain: args.domain })
         const r = await api(entry, 'DELETE', '/api/domains/' + encodeURIComponent(args.domain))
         return { backup: b.data, delete: r.data }
+      }
+      case 'db_list': {
+        const r = await api(entry, 'GET', '/api/databases')
+        return r.data
+      }
+      case 'db_create': {
+        const password = genPassword()
+        const user = args.user || (String(args.name).slice(0, 12) + '_u')
+        const r = await api(entry, 'POST', '/api/databases', { name: args.name, user, password })
+        if (r.data && r.data.ok) return { ...r.data, user, password_once: password, note: 'Parola e afisata o singura data. Salveaz-o acum.' }
+        return r.data
+      }
+      case 'db_password_reset': {
+        const password = genPassword()
+        const r = await api(entry, 'POST', '/api/databases/changepass', { user: args.user, password })
+        if (r.data && r.data.ok) return { ...r.data, password_once: password, note: 'Parola noua, afisata o singura data.' }
+        return r.data
+      }
+      case 'db_delete': {
+        const name = String(args.name || '')
+        if (!/^[a-zA-Z0-9_]+$/.test(name)) return { error: 'invalid_name' }
+        const ts = new Date().toISOString().replace(/[:.]/g, '-')
+        const dump = '/opt/hostpanel/backups/db-' + name + '-' + ts + '.sql'
+        const d = await run('mkdir -p /opt/hostpanel/backups && mysqldump --single-transaction `' + name + '` > ' + dump + ' 2>/dev/null; test -s ' + dump + ' && echo DUMP_OK || echo DUMP_FAIL')
+        const r = await api(entry, 'DELETE', '/api/databases/' + encodeURIComponent(name))
+        return { dump: (d.out || '').includes('DUMP_OK') ? dump : 'dump_esuat', delete: r.data }
+      }
+      case 'email_list': {
+        const r = await api(entry, 'GET', '/api/email/accounts')
+        return r.data
+      }
+      case 'email_create': {
+        const password = genPassword()
+        const r = await api(entry, 'POST', '/api/email/accounts', { email: args.email, password, quota: args.quota })
+        if (r.data && r.data.ok) return { ...r.data, password_once: password, note: 'Parola e afisata o singura data. Salveaz-o acum.' }
+        return r.data
+      }
+      case 'email_password_reset': {
+        const password = genPassword()
+        const r = await api(entry, 'POST', '/api/email/changepass', { email: args.email, password })
+        if (r.data && r.data.ok) return { ...r.data, password_once: password, note: 'Parola noua, afisata o singura data.' }
+        return r.data
+      }
+      case 'email_delete': {
+        const r = await api(entry, 'DELETE', '/api/email/accounts/' + encodeURIComponent(args.email))
+        return r.data
+      }
+      case 'cron_list': {
+        const r = await api(entry, 'GET', '/api/cron')
+        return r.data
+      }
+      case 'cron_create': {
+        const schedule = String(args.schedule || '').trim()
+        const command = String(args.command || '').trim()
+        if (!/^[\d\*\/,\- ]+$/.test(schedule) || schedule.split(/\s+/).length !== 5) return { error: 'invalid_schedule', hint: 'Format: 5 campuri cron, ex. "0 3 * * *"' }
+        if (/[;|&`$><\n\r]/.test(command)) return { error: 'command_not_allowed', hint: 'Fara operatori shell (; | & ` $ > <)' }
+        const okCmd = /^(php|php8\.\d)\s+\/var\/www\/[^\s]+\.php(\s|$)/.test(command) || /^curl\s+(-[a-zA-Z]+\s+)*https:\/\/[^\s]+$/.test(command) || /^wp\s+.*--path=\/var\/www\//.test(command)
+        if (!okCmd) return { error: 'command_not_allowed', hint: 'Forme permise: php /var/www/.../*.php, curl https://..., wp ... --path=/var/www/...' }
+        const r = await api(entry, 'POST', '/api/cron', { schedule, command })
+        return r.data
+      }
+      case 'cron_delete': {
+        const r = await api(entry, 'DELETE', '/api/cron/' + parseInt(args.index, 10))
+        return r.data
       }
       default: return { error: 'not_implemented' }
     }
