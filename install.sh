@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-18.558"
+INSTALLER_VERSION="2026-12-18.559"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -121,7 +121,8 @@ install_dependencies() {
   log "Installing system dependencies (Nginx, Node.js 20, PHP-FPM, database, mail, firewall)…"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
-  apt-get install -y ca-certificates curl gnupg openssl ufw fail2ban certbot python3-certbot-nginx nginx dnsutils unzip zip rsync
+  apt-get install -y ca-certificates curl gnupg openssl ufw fail2ban certbot python3-certbot-nginx nginx dnsutils unzip zip rsync clamav
+  freshclam --quiet >/dev/null 2>&1 || true
 
   # Node.js 20 LTS from the NodeSource apt repository (keyring, no curl|bash)
   if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
