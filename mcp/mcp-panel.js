@@ -9,7 +9,7 @@ import crypto from 'crypto'
 
 const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
 const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
-const MCP_VERSION = '2.4.0'
+const MCP_VERSION = '2.5.0'
 function genPassword() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
   let p = ''
@@ -129,6 +129,9 @@ export function registerMcp(app, deps) {
     { name: 'file_read', level: 'read', description: 'Read a text file (max 100 KB returned).', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
     { name: 'backup_list', level: 'read', description: 'List available backups.', inputSchema: { type: 'object', properties: {} } },
     { name: 'stats_overview', level: 'read', description: 'Panel statistics overview.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'speed_check', level: 'read', description: 'Measure a URL: HTTP status, time to first byte, total load time, page size, redirects.', inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] } },
+    { name: 'seo_check', level: 'read', description: 'Basic on-page SEO check for a URL: title, meta description, headings, image alt coverage, canonical, robots meta, score.', inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] } },
+    { name: 'uptime_status', level: 'read', description: 'Uptime Monitor status: monitored sites, up/down state, last check, uptime percent.', inputSchema: { type: 'object', properties: {} } },
     { name: 'service_restart', level: 'write', description: 'Restart a core service from the allowlist (never the panel itself). Requires confirm=true.', inputSchema: { type: 'object', properties: { service: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['service', 'confirm'] } },
     { name: 'file_write', level: 'write', description: 'Write a text file under the user web root. Requires confirm=true.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['path', 'content', 'confirm'] } },
     { name: 'backup_create', level: 'write', description: 'Create a backup for a domain. Requires confirm=true.', inputSchema: { type: 'object', properties: { domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['domain', 'confirm'] } },
@@ -186,6 +189,56 @@ export function registerMcp(app, deps) {
     switch (name) {
       case 'server_status': { const r = await api(entry, 'GET', '/api/stats'); return r.data }
       case 'stats_overview': { const r = await api(entry, 'GET', '/api/stats'); return r.data }
+      case 'speed_check': {
+        const url = String(args.url || '')
+        if (!/^https?:\/\//i.test(url)) throw mcpError(-32602, 'url must start with http:// or https://')
+        const t0 = Date.now()
+        const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(30000), headers: { 'User-Agent': 'HostPanel-MCP/2.5' } })
+        const ttfb = Date.now() - t0
+        const buf = await res.arrayBuffer()
+        return { url, final_url: res.url, status: res.status, ttfb_ms: ttfb, total_ms: Date.now() - t0, size_bytes: buf.byteLength, content_type: res.headers.get('content-type') }
+      }
+      case 'seo_check': {
+        const url = String(args.url || '')
+        if (!/^https?:\/\//i.test(url)) throw mcpError(-32602, 'url must start with http:// or https://')
+        const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(30000), headers: { 'User-Agent': 'HostPanel-MCP/2.5' } })
+        const html = await res.text()
+        const pick = (re) => { const m = html.match(re); return m ? m[1].replace(/\s+/g, ' ').trim() : null }
+        const title = pick(/<title[^>]*>([^<]*)<\/title>/i)
+        const description = pick(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i) || pick(/<meta[^>]+content=["']([^"']*)["'][^>]+name=["']description["']/i)
+        const canonical = pick(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']*)["']/i)
+        const robots = pick(/<meta[^>]+name=["']robots["'][^>]+content=["']([^"']*)["']/i)
+        const h1 = (html.match(/<h1[\s>]/gi) || []).length
+        const h2 = (html.match(/<h2[\s>]/gi) || []).length
+        const imgs = html.match(/<img[^>]*>/gi) || []
+        const imgsAlt = imgs.filter(i => /alt=["'][^"']+["']/i.test(i)).length
+        const checks = [
+          { name: 'title present', ok: !!title },
+          { name: 'title length 30-60', ok: !!title && title.length >= 30 && title.length <= 60 },
+          { name: 'meta description present', ok: !!description },
+          { name: 'meta description length 70-160', ok: !!description && description.length >= 70 && description.length <= 160 },
+          { name: 'exactly one h1', ok: h1 === 1 },
+          { name: 'has h2 headings', ok: h2 > 0 },
+          { name: 'images have alt text', ok: imgs.length === 0 || imgsAlt === imgs.length },
+          { name: 'canonical set', ok: !!canonical },
+          { name: 'https', ok: res.url.startsWith('https://') },
+          { name: 'status 200', ok: res.status === 200 }
+        ]
+        const score = Math.round(checks.filter(c => c.ok).length / checks.length * 100)
+        return { url, final_url: res.url, status: res.status, score, title, description, canonical, robots, h1_count: h1, h2_count: h2, images: imgs.length, images_with_alt: imgsAlt, checks }
+      }
+      case 'uptime_status': {
+        const candidates = ['/opt/uptime-monitor/data.json', '/opt/hostpanel-tools/uptime-monitor/data.json']
+        for (const p of candidates) {
+          try {
+            const raw = fs.readFileSync(p, 'utf8')
+            const data = JSON.parse(raw)
+            const list = Array.isArray(data) ? data : (data.monitors || data.sites || [])
+            return { source: p, monitors: list.map(m => ({ name: m.name || m.url, url: m.url, status: m.status || m.state || (m.up ? 'up' : 'down'), last_check: m.lastCheck || m.last_check || m.checkedAt || null, uptime_percent: m.uptimePercent ?? m.uptime_percent ?? null })) }
+          } catch {}
+        }
+        return { monitors: [], note: 'Uptime Monitor data not found on this server. Install the tools package from the Tools page first.' }
+      }
       case 'site_list': { const r = await api(entry, 'GET', '/api/domains'); return r.data }
       case 'site_get': {
         const r = await api(entry, 'GET', '/api/domains')
