@@ -9,7 +9,7 @@ import crypto from 'crypto'
 
 const TOKENS_FILE = '/etc/hostpanel/mcp_tokens.json'
 const AUDIT_FILE = '/var/log/hostpanel-mcp.log'
-const MCP_VERSION = '2.2.0'
+const MCP_VERSION = '2.3.0'
 function genPassword() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
   let p = ''
@@ -155,7 +155,17 @@ export function registerMcp(app, deps) {
     { name: 'email_delete', level: 'destructive', description: 'Delete an email account. Requires confirm=true.', inputSchema: { type: 'object', properties: { email: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['email', 'confirm'] } },
     { name: 'cron_list', level: 'read', description: 'List cron jobs (index, schedule, command). System jobs are marked.', inputSchema: { type: 'object', properties: {} } },
     { name: 'cron_create', level: 'write', description: 'Create a cron job. Commands are restricted to safe forms (php/curl/wp on /var/www paths, no shell operators). Requires confirm=true.', inputSchema: { type: 'object', properties: { schedule: { type: 'string' }, command: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['schedule', 'command', 'confirm'] } },
-    { name: 'cron_delete', level: 'destructive', description: 'Delete a cron job by its index from cron_list. System jobs cannot be deleted. Requires confirm=true.', inputSchema: { type: 'object', properties: { index: { type: 'number' }, confirm: { type: 'boolean' } }, required: ['index', 'confirm'] } }
+    { name: 'cron_delete', level: 'destructive', description: 'Delete a cron job by its index from cron_list. System jobs cannot be deleted. Requires confirm=true.', inputSchema: { type: 'object', properties: { index: { type: 'number' }, confirm: { type: 'boolean' } }, required: ['index', 'confirm'] } },
+    { name: 'file_mkdir', level: 'write', description: 'Create a directory inside an owned domain under /var/www. Requires confirm=true.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['path', 'confirm'] } },
+    { name: 'file_rename', level: 'write', description: 'Rename or move a file/directory within owned domains under /var/www. Requires confirm=true.', inputSchema: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['from', 'to', 'confirm'] } },
+    { name: 'file_copy', level: 'write', description: 'Copy a file/directory within owned domains under /var/www. Requires confirm=true.', inputSchema: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['from', 'to', 'confirm'] } },
+    { name: 'file_delete', level: 'destructive', description: 'Delete a file/directory inside an owned domain. A copy is saved to the trash backup first. Requires confirm=true.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['path', 'confirm'] } },
+    { name: 'backup_restore', level: 'destructive', description: 'Restore a domain from a backup file (from backup_list). A fresh backup of the current state is created first. Requires confirm=true.', inputSchema: { type: 'object', properties: { file: { type: 'string' }, domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['file', 'domain', 'confirm'] } },
+    { name: 'backup_delete', level: 'destructive', description: 'Delete a backup file by name (from backup_list). Requires confirm=true.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['name', 'confirm'] } },
+    { name: 'ftp_list', level: 'read', description: 'List FTP accounts.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'ftp_create', level: 'write', description: 'Create an FTP account for a domain. A strong password is generated and returned ONCE. Requires confirm=true.', inputSchema: { type: 'object', properties: { username: { type: 'string' }, domain: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['username', 'domain', 'confirm'] } },
+    { name: 'ftp_password_reset', level: 'write', description: 'Reset an FTP account password. The new password is returned ONCE. Requires confirm=true.', inputSchema: { type: 'object', properties: { username: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['username', 'confirm'] } },
+    { name: 'ftp_delete', level: 'destructive', description: 'Delete an FTP account. Requires confirm=true.', inputSchema: { type: 'object', properties: { username: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['username', 'confirm'] } }
   ]
 
   async function callTool(entry, name, args) {
@@ -335,6 +345,60 @@ export function registerMcp(app, deps) {
       }
       case 'cron_delete': {
         const r = await api(entry, 'DELETE', '/api/cron/' + parseInt(args.index, 10))
+        return r.data
+      }
+      case 'file_mkdir': case 'file_rename': case 'file_copy': case 'file_delete': {
+        const doms = await api(entry, 'GET', '/api/domains')
+        const owned = (Array.isArray(doms.data) ? doms.data : []).map(d => d.domain)
+        const jail = (p) => {
+          const norm = String(p || '').replace(/\\/g, '/')
+          if (norm.includes('..')) return null
+          return owned.some(d => norm === '/var/www/' + d || norm.startsWith('/var/www/' + d + '/')) ? norm : null
+        }
+        if (name === 'file_mkdir') {
+          const p = jail(args.path); if (!p) return { error: 'path_not_owned', hint: 'Calea trebuie sa fie in /var/www/<domeniu detinut>/' }
+          const r = await api(entry, 'POST', '/api/files/mkdir', { path: p }); return r.data
+        }
+        if (name === 'file_rename' || name === 'file_copy') {
+          const f = jail(args.from), t = jail(args.to)
+          if (!f || !t) return { error: 'path_not_owned', hint: 'Ambele cai trebuie sa fie in domenii detinute sub /var/www/' }
+          const r = await api(entry, 'POST', name === 'file_rename' ? '/api/files/rename' : '/api/files/copy', { from: f, to: t }); return r.data
+        }
+        const p = jail(args.path); if (!p) return { error: 'path_not_owned' }
+        const ts = new Date().toISOString().replace(/[:.]/g, '-')
+        const base = p.split('/').filter(Boolean).pop()
+        const trash = '/opt/hostpanel/backups/trash-' + ts + '-' + base
+        const cp = await run('mkdir -p /opt/hostpanel/backups && cp -a "' + p + '" "' + trash + '" 2>/dev/null; test -e "' + trash + '" && echo TRASH_OK || echo TRASH_FAIL')
+        const r = await api(entry, 'DELETE', '/api/files?path=' + encodeURIComponent(p))
+        return { trash_copy: (cp.out || '').includes('TRASH_OK') ? trash : 'copie_esuata', delete: r.data }
+      }
+      case 'backup_restore': {
+        const pre = await api(entry, 'POST', '/api/backup', { domain: args.domain })
+        const r = await api(entry, 'POST', '/api/backup/restore', { file: args.file, domain: args.domain })
+        return { pre_backup: pre.data, restore: r.data }
+      }
+      case 'backup_delete': {
+        const r = await api(entry, 'DELETE', '/api/backup/' + encodeURIComponent(args.name))
+        return r.data
+      }
+      case 'ftp_list': {
+        const r = await api(entry, 'GET', '/api/ftp')
+        return r.data
+      }
+      case 'ftp_create': {
+        const password = genPassword()
+        const r = await api(entry, 'POST', '/api/ftp', { username: args.username, password, domain: args.domain })
+        if (r.data && r.data.ok) return { ...r.data, password_once: password, note: 'Parola e afisata o singura data. Salveaz-o acum.' }
+        return r.data
+      }
+      case 'ftp_password_reset': {
+        const password = genPassword()
+        const r = await api(entry, 'POST', '/api/ftp/password', { username: args.username, password })
+        if (r.data && r.data.ok) return { ...r.data, password_once: password, note: 'Parola noua, afisata o singura data.' }
+        return r.data
+      }
+      case 'ftp_delete': {
+        const r = await api(entry, 'DELETE', '/api/ftp/' + encodeURIComponent(args.username))
         return r.data
       }
       default: return { error: 'not_implemented' }
