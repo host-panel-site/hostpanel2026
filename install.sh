@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-18.572"
+INSTALLER_VERSION="2026-12-20.667"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -27,7 +27,22 @@ PANEL_PORT="3000"
 CLIENT_EMAIL="${HOSTPANEL_EMAIL:-}"
 PANEL_DOMAIN="${HOSTPANEL_PANEL_DOMAIN:-}"
 ENABLE_MAIL="${HOSTPANEL_MAIL:-1}"
-ENABLE_BIND="${HOSTPANEL_BIND:-0}"
+ENABLE_BIND="${HOSTPANEL_BIND:-1}"
+ENABLE_PHP="${HOSTPANEL_PHP:-1}"
+# Install profile by server role (chosen in the panel wizard):
+#   full  - main panel server (everything)
+#   lb    - load balancer node (nginx+PHP+panel agent, no mail/BIND)
+#   ns    - nameserver node (BIND+panel agent, no mail/PHP)
+#   lbns  - load balancer + nameserver (no mail)
+#   clone - full backup clone (complete stack, like full)
+PROFILE="${HOSTPANEL_PROFILE:-full}"
+case "$PROFILE" in
+  ns) ENABLE_MAIL=0; ENABLE_PHP=0 ;;
+  lb) ENABLE_MAIL=0; ENABLE_BIND=0 ;;
+  lbns) ENABLE_MAIL=0 ;;
+  full|clone) ;;
+  *) echo "Invalid HOSTPANEL_PROFILE: $PROFILE" >&2; exit 2 ;;
+esac
 ACTIVATION_WAIT_SEC="${HOSTPANEL_ACTIVATION_WAIT:-900}"
 
 mkdir -p "$(dirname "$LOG_FILE")"
@@ -58,6 +73,55 @@ https_download() { # url dest — HTTPS only, TLS 1.2+, fail on HTTP errors
     || die "Download failed: $1"
 }
 
+# HP_MASTER_PUBKEY_BEGIN
+HP_MASTER_PUBKEY="-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAwJWBEgbNsZ+IJsD7tJcFU0UAMxjkzDYSPss/uCa6F8o=
+-----END PUBLIC KEY-----"
+# HP_MASTER_PUBKEY_END
+
+verify_signed_manifest() { # tarball
+  # Verifica manifestul semnat Ed25519 al pachetului (daca exista):
+  # semnatura peste JSON canonic + sha256/size din manifest == fisierul local.
+  # Fara manifest (server vechi) se continua pe HTTPS+SHA256 cu avertisment.
+  local dest="$1" man="${1}.manifest.json"
+  if ! curl -fsSL --proto '=https' --tlsv1.2 -o "$man" "${PACKAGE_URL}.manifest.json" 2>/dev/null; then
+    warn "No signed manifest published; relying on HTTPS + SHA256"
+    return 0
+  fi
+  if [ -z "$HP_MASTER_PUBKEY" ]; then
+    warn "Signed manifest present but no embedded master key in installer; relying on HTTPS + SHA256"
+    return 0
+  fi
+  if ! command -v node >/dev/null 2>&1; then
+    log "Installing Node.js (needed for signed manifest verification)"
+    apt-get update -qq && apt-get install -y -qq nodejs || die "Node.js installation failed (required for manifest verification)"
+  fi
+  HP_MANIFEST="$man" HP_TARBALL="$dest" HP_PUBKEY="$HP_MASTER_PUBKEY" node -e '
+const fs = require("fs"), crypto = require("crypto");
+const canon = (v) => Array.isArray(v) ? v.map(canon) : (v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v);
+const doc = JSON.parse(fs.readFileSync(process.env.HP_MANIFEST, "utf8"));
+const m = doc.manifest, sig = doc.signature;
+if (!m || !sig) { console.error("manifest incomplet"); process.exit(1); }
+const ok = crypto.verify(null, Buffer.from(JSON.stringify(canon(m))), crypto.createPublicKey(process.env.HP_PUBKEY), Buffer.from(sig, "base64"));
+if (!ok) { console.error("semnatura manifest invalida"); process.exit(1); }
+const buf = fs.readFileSync(process.env.HP_TARBALL);
+const sha = crypto.createHash("sha256").update(buf).digest("hex");
+if (sha !== m.sha256 || buf.length !== m.size) { console.error("manifest sha256/size nu corespunde pachetului"); process.exit(1); }
+console.log("manifest semnat OK v" + m.version);
+' || die "Signed manifest verification FAILED — aborting"
+  log "Signed manifest verification OK"
+}
+
+configure_watchdog() {
+  # Watchdog independent de panou (revenire automata la update stricat).
+  local wd="$INSTALL_DIR/tools/safe-update/install-watchdog.sh"
+  if [ -f "$wd" ]; then
+    bash "$wd" || warn "Watchdog installation failed (panel still works; updates lose auto-rollback)"
+  else
+    warn "Watchdog installer not in package (old package); skipping"
+  fi
+}
+
 download_and_verify_package() { # dest_tarball
   local dest="$1" sha_file="${1}.sha256"
   log "Downloading package over HTTPS: $PACKAGE_URL"
@@ -84,6 +148,7 @@ download_and_verify_package() { # dest_tarball
   [ -n "$expected" ] && [ "$expected" = "$actual" ] \
     || die "SHA256 verification FAILED — aborting installation"
   log "SHA256 verification OK"
+  verify_signed_manifest "$dest"
 }
 
 ask_email() {
@@ -117,11 +182,94 @@ ask_email() {
 }
 
 # ---------------- dependencies ----------------
+# Minimal VPS images often ship without the universe repository, which
+# makes apt fail with "has no installation candidate" for common
+# packages (fail2ban, certbot, clamav, mc, php-*). Enable it first.
+ensure_universe() {
+  [ "${OS_ID:-}" = "ubuntu" ] || return 0
+  if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+    if ! grep -qE '^Components:.*\buniverse\b' /etc/apt/sources.list.d/ubuntu.sources; then
+      log "Enabling Ubuntu universe repository…"
+      sed -i -E 's/^Components:(.*)$/Components:\1 universe/' /etc/apt/sources.list.d/ubuntu.sources
+    fi
+  elif [ -f /etc/apt/sources.list ]; then
+    if ! grep -qE '\buniverse\b' /etc/apt/sources.list; then
+      log "Enabling Ubuntu universe repository…"
+      sed -i -E 's/^(deb .* (main|restricted))$/\1 universe/' /etc/apt/sources.list || true
+      grep -qE '\buniverse\b' /etc/apt/sources.list || echo "deb http://archive.ubuntu.com/ubuntu ${VERSION_CODENAME:-noble} universe" >> /etc/apt/sources.list
+    fi
+  fi
+}
+
+
+# --- Robustete apt (2026-12-19): DNS/mirror temporar cazut nu mai opreste instalarea ---
+hp_wait_dns() {
+  local i host
+  for i in $(seq 1 12); do
+    host="$(awk '/^deb /{print $2; exit}' /etc/apt/sources.list 2>/dev/null | sed -E 's#https?://([^/]+).*#\1#')"
+    [ -z "$host" ] && host="deb.debian.org"
+    if getent hosts "$host" >/dev/null 2>&1; then return 0; fi
+    log "Astept DNS pentru $host ($i/12)…"
+    sleep 5
+  done
+  return 1
+}
+hp_fix_mirror() {
+  # Daca mirrorul configurat nu se rezolva, trecem pe mirrorul oficial Debian.
+  if [ "${OS_ID:-}" = "debian" ]; then
+    local f
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+      [ -f "$f" ] || continue
+      if grep -qE 'repos\.clouding\.io|clouding\.io' "$f"; then
+        log "Mirror Clouding inlocuit cu deb.debian.org in $f"
+        sed -i -E 's#https?://debian\.repos\.clouding\.io/debian-security#http://deb.debian.org/debian-security#g; s#https?://debian\.repos\.clouding\.io/debian#http://deb.debian.org/debian#g' "$f"
+      fi
+    done
+  fi
+}
+hp_apt_update() {
+  hp_wait_dns || hp_fix_mirror
+  local i
+  for i in 1 2 3 4 5; do
+    if apt-get update -y; then return 0; fi
+    log "apt-get update a esuat (incercarea $i/5) — repar mirrorul si reincerc…"
+    hp_fix_mirror
+    hp_wait_dns || true
+    sleep 5
+  done
+  return 1
+}
+hp_apt_install() {
+  local i
+  for i in 1 2 3; do
+    if DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; then return 0; fi
+    log "apt-get install a esuat (incercarea $i/3) — update + reincerc…"
+    hp_apt_update || true
+    sleep 5
+  done
+  return 1
+}
+
+ensure_sshpass() {
+  command -v sshpass >/dev/null 2>&1 && return 0
+  log "Installing sshpass (required to add further servers from the panel)…"
+  ensure_universe
+  apt-get update -y >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass || warn "sshpass install failed — the panel will retry at startup"
+}
 install_dependencies() {
   log "Installing system dependencies (Nginx, Node.js 20, PHP-FPM, database, mail, firewall)…"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y
-  apt-get install -y ca-certificates curl gnupg openssl ufw fail2ban certbot python3-certbot-nginx nginx dnsutils unzip zip rsync clamav
+  ensure_universe
+  hp_apt_update
+  # Core packages: required for the panel to work — failure aborts.
+  hp_apt_install ca-certificates curl gnupg openssl ufw nginx dnsutils unzip zip rsync sshpass
+  # Optional packages: one failure must not kill the installation.
+  local opt_pkgs="fail2ban certbot python3-certbot-nginx"
+  if [ "$PROFILE" = "full" ] || [ "$PROFILE" = "clone" ]; then opt_pkgs="$opt_pkgs clamav mc"; fi
+  for opt_pkg in $opt_pkgs; do
+    apt-get install -y "$opt_pkg" || warn "Optional package $opt_pkg could not be installed — continuing without it"
+  done
   freshclam --quiet >/dev/null 2>&1 || true
 
   # Node.js 20 LTS from the NodeSource apt repository (keyring, no curl|bash)
@@ -148,11 +296,61 @@ install_dependencies() {
     apt-get install -y postfix dovecot-core dovecot-imapd dovecot-pop3d
   fi
   if [ "$ENABLE_BIND" = "1" ]; then
-    apt-get install -y bind9 bind9-utils
+    apt-get install -y bind9 bind9-utils || apt-get install -y bind9 bind9utils
   fi
+  ensure_bind
 
-  ensure_php_fpm
+  if [ "$ENABLE_PHP" = "1" ]; then ensure_php_fpm; fi
   configure_firewall
+}
+
+# DNS autoritativ (BIND9): instalat, pornit la boot, fara conflict cu
+# stub-ul systemd-resolved (127.0.0.53:53), port 53 deschis in firewall.
+# Rulat la instalare si la update — auto-reparare pentru slave-uri vechi.
+ensure_bind() {
+  [ "$ENABLE_BIND" = "1" ] || return 0
+  if ! command -v named >/dev/null 2>&1; then
+    log "Installing BIND9 (authoritative DNS)…"
+    apt-get update -y >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confold" bind9 bind9-utils || DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confold" bind9 bind9utils || warn "BIND9 install failed — panel will retry at startup"
+  fi
+  mkdir -p /etc/bind /var/cache/bind /etc/bind/zones
+  # systemd-resolved stub listener occupies 127.0.0.53:53; BIND must own :53.
+  if ss -H -lunpt 'sport = :53' 2>/dev/null | grep -q '127.0.0.53:53' || { [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf | grep -q stub-resolv; }; then
+    log "Disabling systemd-resolved stub listener (BIND owns port 53)…"
+    mkdir -p /etc/systemd/resolved.conf.d
+    printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/hostpanel-dns.conf
+    systemctl restart systemd-resolved >/dev/null 2>&1 || true
+    if [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf | grep -q stub-resolv; then
+      cp /etc/resolv.conf "/etc/resolv.conf.bak-$(date +%s)" 2>/dev/null || true
+      rm -f /etc/resolv.conf
+      if [ -f /run/systemd/resolve/resolv.conf ]; then ln -s /run/systemd/resolve/resolv.conf /etc/resolv.conf; else printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf; fi
+    fi
+  fi
+  if command -v ufw >/dev/null 2>&1; then
+    ufw allow 53/tcp comment 'HostPanel DNS' >/dev/null 2>&1 || true
+    ufw allow 53/udp comment 'HostPanel DNS' >/dev/null 2>&1 || true
+  fi
+  if ! ufw status 2>/dev/null | grep -q 'Status: active'; then
+    for p in udp tcp; do
+      iptables -C INPUT -p $p --dport 53 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p $p --dport 53 -m comment --comment HostPanel-DNS -j ACCEPT 2>/dev/null || true
+      ip6tables -C INPUT -p $p --dport 53 -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p $p --dport 53 -m comment --comment HostPanel-DNS -j ACCEPT 2>/dev/null || true
+    done
+  fi
+  chown root:bind /etc/bind/hostpanel-tsig.key /etc/bind/hostpanel-tsig-*.key 2>/dev/null || true
+  chmod 640 /etc/bind/hostpanel-tsig.key /etc/bind/hostpanel-tsig-*.key 2>/dev/null || true
+  chown root:bind /etc/bind/named.conf.local 2>/dev/null || true
+  chmod 644 /etc/bind/named.conf.local 2>/dev/null || true
+  chgrp bind /etc/bind/zones 2>/dev/null || true
+  chmod 2775 /etc/bind/zones 2>/dev/null || true
+  chgrp bind /etc/bind/zones/db.* 2>/dev/null || true
+  chmod 664 /etc/bind/zones/db.* 2>/dev/null || true
+  chown bind:bind /var/cache/bind 2>/dev/null || true
+  chmod 775 /var/cache/bind 2>/dev/null || true
+  systemctl enable bind9 >/dev/null 2>&1 || systemctl enable named >/dev/null 2>&1 || true
+  systemctl reset-failed bind9 >/dev/null 2>&1 || true
+  systemctl reset-failed named >/dev/null 2>&1 || true
+  log "BIND9 ensured (installed, enabled, port 53 open)"
 }
 
 # Firewall (ufw): default-deny incoming with the panel's public ports
@@ -206,7 +404,7 @@ configure_firewall() {
 ensure_php_fpm() {
   if ! ls /run/php/php*-fpm.sock >/dev/null 2>&1; then
     log "Installing PHP-FPM…"
-    apt-get install -y php-fpm php-mysql php-gd php-curl php-mbstring php-xml php-zip php-intl php-bcmath
+    hp_apt_install php-fpm php-mysql php-gd php-curl php-mbstring php-xml php-zip php-intl php-bcmath
   fi
   local php_fpm_unit
   php_fpm_unit="$(systemctl list-unit-files 'php*-fpm.service' --no-legend 2>/dev/null | awk '{print $1}' | head -1)"
@@ -220,9 +418,40 @@ ensure_php_fpm() {
 
 # ---------------- secrets & config ----------------
 generate_secrets() {
-  log "Generating per-installation secrets (stored 600, never sent anywhere)…"
   install -d -m 0700 "$CONFIG_DIR"
   local mysql_pass internal_token
+  # Resume after an interrupted install: reuse existing secrets so the
+  # database password and panel config stay in sync.
+  if [ -f "$CONFIG_DIR/secrets.env" ]; then
+    mysql_pass="$(sed -n 's/^MYSQL_ROOT_PASSWORD=//p' "$CONFIG_DIR/secrets.env" | head -n1)"
+    internal_token="$(sed -n 's/^HOSTPANEL_INTERNAL_TOKEN=//p' "$CONFIG_DIR/secrets.env" | head -n1)"
+    if [ -n "$mysql_pass" ] && [ -n "$internal_token" ]; then
+      log "Reusing existing installation secrets (resume after interrupted install)"
+      if mysql -u root -p"$mysql_pass" -e "SELECT 1" >/dev/null 2>&1; then
+        log "Database root password already matches secrets.env"
+      elif mysql -u root -e "SELECT 1" >/dev/null 2>&1; then
+        mysql -u root <<SQL
+ALTER USER 'root'@'localhost' IDENTIFIED BY '$mysql_pass';
+FLUSH PRIVILEGES;
+SQL
+        log "Database root password re-applied from secrets.env"
+      else
+        warn "Could not verify database root password automatically — set it manually"
+      fi
+      unset mysql_pass internal_token
+      install -d -m 0755 "$INSTALL_DIR"
+      if [ ! -s "$INSTALL_DIR/mcp_service_token.txt" ]; then
+        printf '%s' "$(rand_secret 32)" > "$INSTALL_DIR/mcp_service_token.txt"
+        chmod 600 "$INSTALL_DIR/mcp_service_token.txt"
+        chown www-data:www-data "$INSTALL_DIR/mcp_service_token.txt" 2>/dev/null || true
+      fi
+      [ -f "$INSTALL_DIR/installs.json" ] || printf '[]\n' > "$INSTALL_DIR/installs.json"
+      chmod 644 "$INSTALL_DIR/installs.json" 2>/dev/null || true
+      chown www-data:www-data "$INSTALL_DIR/installs.json" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  log "Generating per-installation secrets (stored 600, never sent anywhere)…"
   mysql_pass="$(rand_secret 24)"
   internal_token="$(rand_secret 32)"
   umask 077
@@ -267,6 +496,7 @@ write_panel_config() {
   if [ -f "$CONFIG_DIR/secrets.env" ]; then
     mysql_pass="$(sed -n 's/^MYSQL_ROOT_PASSWORD=//p' "$CONFIG_DIR/secrets.env" | head -n1)"
   fi
+  [ -f "$CONFIG_DIR/config.json" ] && cp "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.hp-preserve" || true
   cat > "$CONFIG_DIR/config.json" <<EOF
 {
   "panel_domain": "$PANEL_DOMAIN",
@@ -275,10 +505,24 @@ write_panel_config() {
   "is_slave": true,
   "bind_host": "127.0.0.1",
   "bind_port": $PANEL_PORT,
-  "mysql_root_pass": "$mysql_pass"
+  "mysql_root_pass": "$mysql_pass",
+  "node_profile": "$PROFILE",
+  "node_roles": "${HOSTPANEL_ROLES:-}"
 }
 EOF
   chmod 600 "$CONFIG_DIR/config.json"
+  # Resume: preserve registration fields from a previous (interrupted) run.
+  if [ -f "$CONFIG_DIR/config.json.hp-preserve" ]; then
+    python3 - "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.hp-preserve" <<'PY' || true
+import json,sys
+new=json.load(open(sys.argv[1])); old=json.load(open(sys.argv[2]))
+for k in ("owner_username","panel_domain","is_slave","master_url","owner_email","notification_email","resend_api_key","audit_report","ns_custom","ns1","ns1_ip","ns2","ns2_ip","node_profile"):
+    if old.get(k) not in (None,"",False): new[k]=old[k]
+json.dump(new,open(sys.argv[1],"w"),indent=2)
+PY
+    rm -f "$CONFIG_DIR/config.json.hp-preserve"
+    chmod 600 "$CONFIG_DIR/config.json"
+  fi
   # Keep /root/.my.cnf in sync with the same password: panel tools and
   # mysqldump fall back to it, and a stale copy silently breaks backups.
   if [ -n "$mysql_pass" ]; then
@@ -353,6 +597,25 @@ deploy_package() { # tarball target_dir
 }
 
 # ---------------- hardened service configuration ----------------
+configure_logrotate_journald() {
+  # HP671: plafoane de disc de la instalare — logrotate maxsize + jurnal plafonat.
+  cat > /etc/logrotate.d/hostpanel <<'LR'
+/root/.pm2/logs/*.log /var/log/hostpanel/*.log /var/log/hostpanel-system-logs.log {
+    size 20M
+    rotate 5
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+LR
+  printf '#!/bin/sh\n/usr/sbin/logrotate /etc/logrotate.conf >/dev/null 2>&1\n' > /etc/cron.hourly/logrotate-hostpanel
+  chmod +x /etc/cron.hourly/logrotate-hostpanel
+  mkdir -p /etc/systemd/journald.conf.d
+  printf '[Journal]\nSystemMaxUse=200M\nSystemKeepFree=2G\nMaxRetentionSec=7day\n' > /etc/systemd/journald.conf.d/hostpanel.conf
+  systemctl restart systemd-journald >/dev/null 2>&1 || true
+  log "Logrotate maxsize + jurnal plafonat (200M) configurate"
+}
 configure_systemd() {
   cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
@@ -382,6 +645,24 @@ EOF
 }
 
 configure_nginx() {
+  local _prof="${PROFILE:-full}"
+  if [ "$_prof" = "full" ] && [ -f /etc/hostpanel/config.json ]; then _prof="$(python3 -c 'import json;print(json.load(open("/etc/hostpanel/config.json")).get("node_profile","full"))' 2>/dev/null || echo full)"; fi
+  if [ "$_prof" != "full" ]; then
+    log "Profil nod ($_prof): fara panou public — vhost implicit 404 (nodul se administreaza din panoul principal)"
+    cat > /etc/nginx/sites-available/hostpanel <<'EOF'
+server {
+    listen 80 default_server;
+    server_name _;
+    access_log /var/log/nginx/hostpanel-access.log;
+    error_log  /var/log/nginx/hostpanel-error.log;
+    location / { return 404; }
+}
+EOF
+    ln -sf /etc/nginx/sites-available/hostpanel /etc/nginx/sites-enabled/hostpanel
+    rm -f /etc/nginx/sites-enabled/default
+    if nginx -t; then systemctl reload nginx || warn "nginx reload failed"; else warn "nginx -t failed"; fi
+    return 0
+  fi
   # Local reverse proxy: panel stays on 127.0.0.1:$PANEL_PORT.
   # Public HTTPS: the master allocates <username>.panel.host-panel.site
   # with an A record pointing at THIS VPS; certbot issues a local
@@ -420,7 +701,7 @@ server {
 EOF
   ln -sf /etc/nginx/sites-available/hostpanel /etc/nginx/sites-enabled/hostpanel
   rm -f /etc/nginx/sites-enabled/default
-  nginx -t && systemctl reload nginx
+  if nginx -t; then systemctl reload nginx || warn "nginx reload failed — panel stays on 127.0.0.1:$PANEL_PORT"; else warn "nginx -t failed — panel stays on 127.0.0.1:$PANEL_PORT"; fi
   if [ -n "$PANEL_DOMAIN" ]; then
     log "Requesting Let's Encrypt certificate for $PANEL_DOMAIN…"
     certbot --nginx -d "$PANEL_DOMAIN" --non-interactive --agree-tos \
@@ -443,6 +724,7 @@ harden_ssh_and_mail() {
   install -d -m 0755 /etc/ssh/sshd_config.d
   if [ -s /root/.ssh/authorized_keys ]; then
     log "Hardening SSH (key-only root, MaxAuthTries 3)…"
+    warn "Password SSH login will be disabled NOW (an SSH key exists in /root/.ssh/authorized_keys). Your current session stays connected; reconnect with the key or use the panel. To re-enable password login: set PasswordAuthentication yes in /etc/ssh/sshd_config.d/99-hostpanel.conf and reload ssh."
     cat > /etc/ssh/sshd_config.d/99-hostpanel.conf <<'EOF'
 PermitRootLogin prohibit-password
 PasswordAuthentication no
@@ -467,9 +749,7 @@ EOF
 disable_plaintext_auth = yes
 ssl = required
 EOF
-    postconf -e "smtpd_tls_security_level = may" \
-             -e "smtp_tls_security_level = may" \
-             -e "smtpd_tls_auth_only = yes" || true
+    postconf -e "smtpd_tls_security_level=may" "smtp_tls_security_level=may" "smtpd_tls_auth_only=yes" || true
     systemctl restart dovecot postfix || true
   fi
 }
@@ -497,6 +777,7 @@ import { canonicalRegistration } from './master-auth.js';
 const masterUrl = process.env.HOSTPANEL_MASTER_URL;
 const email = process.env.HOSTPANEL_EMAIL;
 const waitSec = Number(process.env.HOSTPANEL_ACTIVATION_WAIT || 900);
+const enrollToken = process.env.HOSTPANEL_ENROLL_TOKEN || '';
 const dir = process.env.HOSTPANEL_CONFIG_DIR || '/etc/hostpanel';
 if (!masterUrl || !email) { console.error('missing env'); process.exit(2); }
 
@@ -514,11 +795,12 @@ const r = await fetch(masterUrl + '/api/installations/request', {
   body: JSON.stringify({
     email, public_key: state.publicKeyPem,
     timestamp: ts, nonce, proof,
+    ...(enrollToken ? { enroll_token: enrollToken } : {}),
   }),
 });
 const req = await r.json().catch(() => ({}));
-if (!r.ok) { console.error('request_failed: ' + (req.error || r.status)); process.exit(1); }
-console.error('Activation email sent by the master to ' + email);
+if (!r.ok) { console.error('request_failed: ' + (req.error || r.status) + ' — checking activation status anyway (resume)'); }
+else console.error('Activation email sent by the master to ' + email);
 console.error('Waiting for activation (up to ' + waitSec + 's)…');
 
 // 2. Poll the signed status endpoint until the account is activated.
@@ -557,7 +839,7 @@ MJS
 
   local out
   out="$(HOSTPANEL_MASTER_URL="$MASTER_URL" HOSTPANEL_EMAIL="$CLIENT_EMAIL" \
-    HOSTPANEL_ACTIVATION_WAIT="$ACTIVATION_WAIT_SEC" HOSTPANEL_CONFIG_DIR="$CONFIG_DIR" \
+    HOSTPANEL_ACTIVATION_WAIT="$ACTIVATION_WAIT_SEC" HOSTPANEL_ENROLL_TOKEN="${HOSTPANEL_ENROLL_TOKEN:-}" HOSTPANEL_CONFIG_DIR="$CONFIG_DIR" \
     node "$INSTALL_DIR/server/identity/register-installation.mjs")" \
     || die "Registration with the master failed (see log above). The panel is installed locally; re-run install.sh after activating the account."
   PANEL_URL="$(printf '%s' "$out" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{console.log(JSON.parse(d).panel_url||"")}catch{console.log("")}})')"
@@ -572,6 +854,12 @@ MJS
 # A record pointing at this VPS. Wait for DNS to become visible, then set
 # the Nginx server_name and issue the local Let's Encrypt certificate.
 configure_panel_domain() {
+  local _prof2="${PROFILE:-full}"
+  if [ "$_prof2" = "full" ] && [ -f /etc/hostpanel/config.json ]; then _prof2="$(python3 -c 'import json;print(json.load(open("/etc/hostpanel/config.json")).get("node_profile","full"))' 2>/dev/null || echo full)"; fi
+  if [ "$_prof2" != "full" ]; then
+    log "Profil nod ($_prof2): fara domeniu public de panou (fara vhost/certificat) — nodul se administreaza din panoul principal"
+    return 0
+  fi
   if [ -z "${PANEL_URL:-}" ]; then
     warn "No panel URL from the master — skipping panel domain HTTPS setup (panel stays reachable via this server's IP on port 80)"
     return 0
@@ -594,13 +882,21 @@ configure_panel_domain() {
   else
     warn "DNS for $PANEL_DOMAIN not visible yet after ~3 min — trying certbot anyway"
   fi
-  configure_nginx
+  configure_nginx || warn "Panel domain HTTPS setup incomplete — panel reachable via this server's IP meanwhile"
 }
 
 health_check() {
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -fsS "http://127.0.0.1:$PANEL_PORT/" >/dev/null 2>&1; then
-      log "Health check OK (panel responding on 127.0.0.1:$PANEL_PORT)"
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PANEL_PORT/api/health" 2>/dev/null || echo 000)
+    if [ "$code" = "200" ]; then
+      local lcode
+      lcode=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$PANEL_PORT/api/login" 2>/dev/null || echo 000)
+      case "$lcode" in 400|401|429) log "Health check OK (health 200 + login $lcode)"; return 0 ;; esac
+    fi
+    # Panou vechi (fara /api/health) la rollback: raspunsul pe / ajunge.
+    if [ "$code" = "404" ] && curl -fsS "http://127.0.0.1:$PANEL_PORT/" >/dev/null 2>&1; then
+      log "Health check OK (legacy panel responding on 127.0.0.1:$PANEL_PORT)"
       return 0
     fi
     sleep 3
@@ -613,15 +909,39 @@ ensure_swap() { # small VPS (RAM < 2 GB): create a 2 GB swap file so MySQL/Node 
   local ram_kb; ram_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
   if [ "$ram_kb" -lt 2097152 ] && [ ! -f /swapfile ]; then
     log "Small VPS detected (${ram_kb} kB RAM) — creating 2 GB swap file"
-    fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
-    chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
-    grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none || true
+    # Swap is a nice-to-have: on containerized VPS swapon is often
+    # forbidden — never abort the installation for it.
+    if chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+      grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      log "Swap file active"
+    else
+      warn "Could not activate swap (common on containerized VPS) — continuing without it"
+      rm -f /swapfile
+    fi
   fi
+  return 0
 }
 
 cmd_install() {
   require_root; ask_email; detect_os
+  # Survive SSH disconnects: re-exec detached (nohup) and follow the log
+  # in the foreground. If the session drops, the installation keeps
+  # running; reconnect and watch: tail -f /var/log/hostpanel-install.log
+  if [ -t 0 ] && [ -z "${HP_DETACHED:-}" ]; then
+    log "Installation will run detached so an SSH disconnect cannot kill it."
+    log "Progress: tail -f $LOG_FILE"
+    HP_DETACHED=1 HOSTPANEL_EMAIL="$CLIENT_EMAIL" nohup bash "$0" install >>"$LOG_FILE" 2>&1 < /dev/null &
+    local hp_pid=$!
+    tail -n 5 -f "$LOG_FILE" &
+    local hp_tail=$!
+    wait "$hp_pid"; local hp_rc=$?
+    kill "$hp_tail" 2>/dev/null || true
+    if [ "$hp_rc" -ne 0 ]; then die "Installation failed (exit $hp_rc) — see $LOG_FILE"; fi
+    exit 0
+  fi
   log "HostPanel installer $INSTALLER_VERSION"
+  log "Install profile: $PROFILE (mail=$ENABLE_MAIL bind=$ENABLE_BIND php=$ENABLE_PHP)"
   ensure_swap
   local tarball="/tmp/hostpanel-v3.tar.gz"
   download_and_verify_package "$tarball"
@@ -630,16 +950,24 @@ cmd_install() {
   write_panel_config
   deploy_package "$tarball" "$INSTALL_DIR"
   configure_systemd
+  configure_logrotate_journald
+  configure_logrotate_journald
+  configure_logrotate_journald
   configure_nginx
   configure_firewall
-  harden_ssh_and_mail
   systemctl start "$SERVICE_NAME"
   health_check || die "Panel failed the health check — see: journalctl -u $SERVICE_NAME"
+  configure_watchdog
   log "Panel tools: downloaded automatically by the panel for paid plans (boot sync + in-panel modal); free plans download nothing"
   register_with_master
+  # SSH/mail hardening runs AFTER registration: disabling password SSH
+  # login must never interrupt the installation session before the
+  # server is registered with the master.
+  harden_ssh_and_mail
   configure_panel_domain
   systemctl restart "$SERVICE_NAME"
-  health_check || warn "Panel not responding after registration restart — check journalctl -u $SERVICE_NAME"
+  health_check || die "Panel failed the health check after registration — see: journalctl -u $SERVICE_NAME"
+  log "INSTALL_COMPLETE profile=$PROFILE panel=${PANEL_URL:-}"
 
   cat <<EOF
 
@@ -668,22 +996,45 @@ cmd_update() {
   [ -d "$INSTALL_DIR" ] || die "HostPanel is not installed ($INSTALL_DIR missing)"
   local tarball="/tmp/hostpanel-v3-update.tar.gz"
   download_and_verify_package "$tarball"
+  # Watchdog: snapshot + update pending INAINTE de aplicare (revenire
+  # automata daca panoul nou nu porneste sanatos). Instalat din pachetul
+  # curent daca lipseste, ca tranzitia sa fie protejata.
+  local wd_cli="/usr/local/lib/hostpanel-watchdog/watchdog.js"
+  if [ ! -f "$wd_cli" ] && [ -f "$INSTALL_DIR/tools/safe-update/install-watchdog.sh" ]; then
+    bash "$INSTALL_DIR/tools/safe-update/install-watchdog.sh" --no-start || warn "Watchdog install failed; continuing with plain backup rollback"
+  fi
+  local new_ver=""
+  new_ver=$(tar -xzOf "$tarball" hostpanel/version.txt 2>/dev/null | tr -d '[:space:]' || echo "")
+  if [ -f "$wd_cli" ] && [ -n "$new_ver" ]; then
+    node "$wd_cli" begin-update --to "$new_ver" >/dev/null 2>&1 || warn "Watchdog snapshot failed; continuing with plain backup rollback"
+  fi
   local backup="/opt/hostpanel-backup-$(date +%Y%m%d%H%M%S)"
   log "Backing up current installation to $backup"
   cp -a "$INSTALL_DIR" "$backup"
   deploy_package "$tarball" "$INSTALL_DIR"
-  ensure_php_fpm
+  configure_watchdog
+  local saved_profile; saved_profile="$(python3 -c 'import json;print(json.load(open("/etc/hostpanel/config.json")).get("node_profile","full"))' 2>/dev/null || echo full)"
+  case "$saved_profile" in ns) ENABLE_PHP=0 ;; esac
+  if [ "$ENABLE_PHP" = "1" ]; then ensure_php_fpm; fi
+  ensure_bind
+  ensure_sshpass
   backfill_mysql_pass
   systemctl restart "$SERVICE_NAME"
+  if [ -f "$wd_cli" ]; then node "$wd_cli" mark-verifying >/dev/null 2>&1 || true; fi
   if health_check; then
     log "Update OK. Previous version kept at $backup"
   else
     warn "Health check failed after update — rolling back"
-    rm -rf "$INSTALL_DIR"
-    mv "$backup" "$INSTALL_DIR"
-    systemctl restart "$SERVICE_NAME"
-    health_check && log "Rollback OK — previous version restored" \
-      || die "Rollback also failed — manual intervention needed (backup: $backup)"
+    if [ -f "$wd_cli" ] && node "$wd_cli" rollback >/dev/null 2>&1; then
+      health_check && log "Rollback OK (watchdog snapshot) — previous version restored" \
+        || die "Rollback also failed — manual intervention needed (backup: $backup)"
+    else
+      rm -rf "$INSTALL_DIR"
+      mv "$backup" "$INSTALL_DIR"
+      systemctl restart "$SERVICE_NAME"
+      health_check && log "Rollback OK — previous version restored" \
+        || die "Rollback also failed — manual intervention needed (backup: $backup)"
+    fi
   fi
 }
 
