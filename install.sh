@@ -160,12 +160,16 @@ ask_email() {
   fi
   # Support `curl ... | bash`: stdin is the pipe, so read the email from
   # the terminal directly when one is available.
+  if [ "${HOSTPANEL_NONINTERACTIVE:-}" = "1" ]; then
+    die "HOSTPANEL_EMAIL is required in non-interactive mode (set HOSTPANEL_EMAIL or use an enrollment token)"
+  fi
   local read_src="/dev/stdin"
   if [ ! -t 0 ]; then
-    if [ -r /dev/tty ]; then
+    if { exec 3</dev/tty; } 2>/dev/null; then
+      exec 3<&-
       read_src="/dev/tty"
     else
-      die "Set HOSTPANEL_EMAIL or run interactively"
+      die "Set HOSTPANEL_EMAIL or run interactively (no terminal available)"
     fi
   fi
   local tries=0
