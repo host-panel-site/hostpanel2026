@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-23.669"
+INSTALLER_VERSION="2026-12-24.670"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -595,7 +595,7 @@ SQL
     chmod 600 "$INSTALL_DIR/mcp_service_token.txt"
     chown www-data:www-data "$INSTALL_DIR/mcp_service_token.txt" 2>/dev/null || true
   fi
-  printf '[]\n' > "$INSTALL_DIR/installs.json"
+  [ -f "$INSTALL_DIR/installs.json" ] || printf '[]\n' > "$INSTALL_DIR/installs.json"
   chmod 644 "$INSTALL_DIR/installs.json"
   chown www-data:www-data "$INSTALL_DIR/installs.json" 2>/dev/null || true
 }
@@ -625,14 +625,18 @@ write_panel_config() {
 }
 EOF
   chmod 600 "$CONFIG_DIR/config.json"
-  # Resume: preserve registration fields from a previous (interrupted) run.
+  # Preserve ALL local config (GSC/SMTP/branding/audit/NS/future fields);
+  # installer values only fill gaps, mysql_root_pass syncs from secrets.env.
   if [ -f "$CONFIG_DIR/config.json.hp-preserve" ]; then
-    python3 - "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.hp-preserve" <<'PY' || true
-import json,sys
+    HP_PROFILE_EXPLICIT="${HOSTPANEL_PROFILE:-}" python3 - "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.hp-preserve" <<'PY' || true
+import json,os,sys
 new=json.load(open(sys.argv[1])); old=json.load(open(sys.argv[2]))
-for k in ("owner_username","panel_domain","is_slave","master_url","owner_email","notification_email","resend_api_key","audit_report","ns_custom","ns1","ns1_ip","ns2","ns2_ip","node_profile"):
-    if old.get(k) not in (None,"",False): new[k]=old[k]
-json.dump(new,open(sys.argv[1],"w"),indent=2)
+merged=dict(old)
+for k,v in new.items():
+    if merged.get(k) in (None,"",False): merged[k]=v
+if new.get("mysql_root_pass"): merged["mysql_root_pass"]=new["mysql_root_pass"]
+if os.environ.get("HP_PROFILE_EXPLICIT"): merged["node_profile"]=new["node_profile"]
+json.dump(merged,open(sys.argv[1],"w"),indent=2)
 PY
     rm -f "$CONFIG_DIR/config.json.hp-preserve"
     chmod 600 "$CONFIG_DIR/config.json"
@@ -682,9 +686,85 @@ print('[hostpanel] mysql_root_pass backfilled into config.json from secrets.env'
 PY
 }
 
+# Generic local client state hold/restore (same definition as safe-update):
+# data/, server/data, tools/*/data, uploads/avatars/quarantine/reports/
+# backups/sessions/storage, token/secret/db/log files, installs.json,
+# mcp_service_token.txt and local config/state JSON names. Package = code
+# only; fresh install has no hold and starts empty.
+hp_local_state() { # action target hold_dir
+  python3 - "$1" "$2" "$3" <<'PYEOF_STATE'
+import json, os, re, shutil, sys
+action, target, hold = sys.argv[1], sys.argv[2], sys.argv[3]
+SEG = {'data','uploads','avatars','quarantine','reports','backups','panel-backups','backup','cache','.cache','tmp','__pycache__','su-staging','sessions','storage','local-data','user-data'}
+NAMES = {'state.json','internal-secret','sessions.json','site-scan.json','seo-notify.json','zone-tokens.json','cloud-backups.json','installs.json','mcp_service_token.txt','.env','users.json','tickets.json','installations.json','installation-requests.json','servers.json','identity.json','stripe-config.json','wordfence.json','db_mapping.json','dns-state.json','clone.json','site-scan-secret','tools_token.txt'}
+RE = re.compile(r'(\.db|\.sqlite3?|\.log|\.jsonl|\.private|\.pem|\.key|\.b64)$|token|secret', re.I)
+def is_local(rel):
+    parts = [x for x in rel.split(os.sep) if x]
+    if not parts: return False
+    if '/'.join(parts).startswith('client/phpmyadmin/'):
+        return any(x in {'data','cache','.cache','tmp','__pycache__'} for x in parts)
+    if any(x in SEG for x in parts): return True
+    return parts[-1] in NAMES or bool(RE.search(parts[-1]))
+if action == 'hold':
+    held = []
+    if os.path.isdir(target):
+        for dirpath, dirnames, filenames in os.walk(target):
+            dirnames[:] = [d for d in dirnames if d != 'node_modules' and not d.startswith('.local-state-hold-') and not d.endswith('.pre-update')]
+            for d in list(dirnames):
+                rel = os.path.relpath(os.path.join(dirpath, d), target)
+                if is_local(rel):
+                    dst = os.path.join(hold, rel)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.move(os.path.join(dirpath, d), dst); held.append(rel); dirnames.remove(d)
+            for f in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, f), target)
+                if is_local(rel):
+                    dst = os.path.join(hold, rel)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.move(os.path.join(dirpath, f), dst); held.append(rel)
+    os.makedirs(hold, exist_ok=True)
+    json.dump({'held': held}, open(os.path.join(hold, '.hp-hold-manifest.json'), 'w'))
+    print(len(held))
+elif action == 'restore':
+    held = []
+    try: held = json.load(open(os.path.join(hold, '.hp-hold-manifest.json')))['held']
+    except Exception:
+        for dirpath, dirnames, filenames in os.walk(hold):
+            for f in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, f), hold)
+                if rel != '.hp-hold-manifest.json': held.append(rel)
+    missing = []
+    for rel in held:
+        src, dst = os.path.join(hold, rel), os.path.join(target, rel)
+        if not os.path.exists(src):
+            if not os.path.exists(dst): missing.append(rel)
+            continue
+        if os.path.isdir(dst) and not os.path.islink(dst): shutil.rmtree(dst)
+        elif os.path.lexists(dst): os.remove(dst)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.move(src, dst)
+        for dirpath, dirnames, filenames in os.walk(dst):
+            for f in filenames:
+                if f in ('internal-secret', '.env') or re.search(r'token|secret', f, re.I):
+                    try: os.chmod(os.path.join(dirpath, f), 0o600)
+                    except Exception: pass
+        if os.path.isfile(dst) and re.search(r'token|secret', os.path.basename(dst), re.I):
+            try: os.chmod(dst, 0o600)
+            except Exception: pass
+    if missing:
+        print('MISSING ' + ','.join(missing)); sys.exit(1)
+    print(len(held))
+PYEOF_STATE
+}
+
 # ---------------- package deployment ----------------
 deploy_package() { # tarball target_dir
-  local tarball="$1" target="$2" staging
+  local tarball="$1" target="$2" staging state_hold=""
+  # Poarta zero date master: respinge pachetul inainte de extract/deploy daca
+  # listarea contine stare locala/secrete (codul phpMyAdmin Upload este exceptat).
+  if tar -tzf "$tarball" | grep -vE '^hostpanel/client/phpmyadmin/' | grep -qE '(^|/)(data|uploads|avatars|quarantine|reports|backups|panel-backups|backup|cache|\.cache|tmp|__pycache__|su-staging)(/|$)|(^|/)(state\.json|internal-secret|sessions\.json|site-scan\.json|seo-notify\.json|zone-tokens\.json|cloud-backups\.json|installs\.json|mcp_service_token\.txt|\.env)$|\.(db|sqlite3?|log|jsonl|private|pem|key|b64)$|[^/]*(token|secret)[^/]*$'; then
+    die "Package contaminated with local/master state — refusing to deploy; current installation untouched"
+  fi
   staging="$(mktemp -d /tmp/hostpanel-deploy.XXXXXX)"
   tar -xzf "$tarball" -C "$staging"
   # The tarball contains a single top-level directory "hostpanel/"
@@ -698,8 +778,27 @@ deploy_package() { # tarball target_dir
   [ -f "$src/server/package.json" ] || die "Package layout unexpected: server/package.json missing (refusing to deploy; current installation untouched)"
   local pkg_version
   pkg_version="$(tr -d '[:space:]' < "$src/server/version.txt")"
+  # Pastreaza TOATA starea locala a clientului; pachetul aduce doar cod.
+  # Instalare noua: nu exista state_hold, deci clientul porneste gol ca date
+  # (GSC Nu implicit in cod, scanare goala, Formulare locale goale).
+  # Hold-ul e pe acelasi filesystem ca target-ul (mv atomic, nu /tmp).
+  if [ -d "$target" ]; then
+    state_hold="$(mktemp -d "$(dirname "$target")/.hostpanel-state.XXXXXX")"
+    local held_count; held_count="$(hp_local_state hold "$target" "$state_hold")"
+    log "Local client state held for update: ${held_count} item(s)"
+  fi
   rm -rf "$target"
-  mv "$src" "$target"
+  if ! mv "$src" "$target"; then
+    mkdir -p "$target"
+    [ -n "$state_hold" ] && hp_local_state restore "$target" "$state_hold" || true
+    die "Package deploy failed - local client state restored to $target"
+  fi
+  if [ -n "$state_hold" ] && [ -d "$state_hold" ]; then
+    local restored_count
+    restored_count="$(hp_local_state restore "$target" "$state_hold")" || die "Local client state restore incomplete - hold kept at $state_hold"
+    rm -rf "$state_hold"
+    log "Local client state restored after update: ${restored_count} item(s) verified"
+  fi
   rm -rf "$staging"
   log "Deployed panel version: $pkg_version"
   log "Installing Node dependencies…"
@@ -1024,20 +1123,116 @@ health_check() {
 }
 
 # ---------------- commands ----------------
-ensure_swap() { # small VPS (RAM < 2 GB): create a 2 GB swap file so MySQL/Node survive
-  local ram_kb; ram_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
-  if [ "$ram_kb" -lt 2097152 ] && [ ! -f /swapfile ]; then
-    log "Small VPS detected (${ram_kb} kB RAM) — creating 2 GB swap file"
-    fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none || true
-    # Swap is a nice-to-have: on containerized VPS swapon is often
-    # forbidden — never abort the installation for it.
-    if chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
-      grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-      log "Swap file active"
-    else
-      warn "Could not activate swap (common on containerized VPS) — continuing without it"
-      rm -f /swapfile
+# Swap + filesystem rule (proprietarul panoului 2026-12-24): Trial client disk is
+# enlarged to 10GB, RAM ~2GB -> swap target 2GB when the disk safely allows.
+# Very small disk (<6GB): never force 2GB (that filled a 4.84GB Trial VPS to
+# 100%); use 512MB or warn lightweight. Larger/master machines: swap scales
+# with resources separately and is never shrunk here.
+hp_swap_target_mb() { # ram_kb disk_total_kb disk_free_kb -> target MB (0 = none safe)
+  python3 - "$1" "$2" "$3" <<'PYEOF_SWAP'
+import sys
+ram, total, free = (int(x) for x in sys.argv[1:4])
+GB = 1024 * 1024
+if total < 6 * GB:
+    target = 512
+elif total < 9 * GB:
+    target = 1024
+else:
+    target = 2048
+if ram >= 8 * GB and total >= 80 * GB:
+    target = 4096
+# Never fill the disk at boot: keep >=1.5GB and >=15% free after swap
+# (>=1GB free for the 512MB lightweight case), stepping down as needed.
+while target > 0:
+    need_free = max(1024 * 1024, int(total * 0.15)) if target > 512 else 1024 * 1024
+    if free - target * 1024 >= need_free:
+        break
+    target = {4096: 2048, 2048: 1024, 1024: 512, 512: 0}[target]
+print(target)
+PYEOF_SWAP
+}
+check_filesystem_expand() {
+  # After a VPS disk enlargement (e.g. Trial -> 10GB) the filesystem may not
+  # have grown yet. Compare block device vs filesystem; online-grow ext/xfs
+  # only when the device is already bigger. Never repartition, never shrink.
+  local src fs_kb dev_bytes fstype
+  src="$(findmnt -no SOURCE / 2>/dev/null || true)"
+  fs_kb="$(df -Pk / 2>/dev/null | awk 'NR==2{print $2+0}')"
+  local free_kb; free_kb="$(df -Pk / 2>/dev/null | awk 'NR==2{print $4+0}')"
+  log "Disk check: filesystem $((fs_kb/1024))MB total, $((free_kb/1024))MB free, source ${src:-unknown}"
+  [ -n "$src" ] && [ -b "$src" ] || return 0
+  dev_bytes="$(lsblk -bno SIZE "$src" 2>/dev/null | head -n1 || true)"
+  [ -n "$dev_bytes" ] || return 0
+  local dev_kb=$((dev_bytes/1024))
+  if [ "$dev_kb" -gt $((fs_kb + 524288)) ]; then
+    fstype="$(findmnt -no FSTYPE / 2>/dev/null || true)"
+    warn "Filesystem not yet expanded after disk enlargement: device $((dev_kb/1024))MB vs filesystem $((fs_kb/1024))MB ($fstype) - attempting online resize"
+    case "$fstype" in
+      ext2|ext3|ext4) resize2fs "$src" >/dev/null 2>&1 && log "Filesystem expanded online (resize2fs): now $(df -Pk / | awk 'NR==2{print int($2/1024)}')MB total, $(df -Pk / | awk 'NR==2{print int($4/1024)}')MB free" || warn "resize2fs failed - filesystem resize still needed (growpart/resize2fs by provider or admin); continuing without forcing" ;;
+      xfs) xfs_growfs / >/dev/null 2>&1 && log "Filesystem expanded online (xfs_growfs)" || warn "xfs_growfs failed - filesystem resize still needed; continuing" ;;
+      *) warn "Filesystem type $fstype needs manual resize after disk enlargement; continuing" ;;
+    esac
+  else
+    log "Filesystem already expanded to device size (no resize needed)"
+  fi
+  return 0
+}
+configure_disk_guard() {
+  # Client disk-guard: safe cleanup/retention, swap/fs checks, SMTP alert.
+  local src="$INSTALL_DIR/tools/hostpanel-disk-guard.sh"
+  if [ -f "$src" ]; then
+    install -m 0755 "$src" /usr/local/bin/hostpanel-disk-guard.sh 2>/dev/null || cp "$src" /usr/local/bin/hostpanel-disk-guard.sh
+    chmod 755 /usr/local/bin/hostpanel-disk-guard.sh 2>/dev/null || true
+    printf '30 6 * * * root /usr/local/bin/hostpanel-disk-guard.sh
+' > /etc/cron.d/hostpanel-disk-guard
+    chmod 644 /etc/cron.d/hostpanel-disk-guard 2>/dev/null || true
+    log "Disk-guard installed (daily 06:30, retention + swap/fs check + alert)"
+  else
+    warn "Disk-guard script not in package; skipping (old package)"
+  fi
+}
+ensure_swap() {
+  check_filesystem_expand
+  local ram_kb disk_kb free_kb swap_kb target_mb
+  ram_kb=$(awk '/MemTotal/{print $2+0}' /proc/meminfo)
+  disk_kb=$(df -Pk / | awk 'NR==2{print $2+0}')
+  free_kb=$(df -Pk / | awk 'NR==2{print $4+0}')
+  swap_kb=$(awk '/SwapTotal/{print $2+0}' /proc/meminfo)
+  target_mb="$(hp_swap_target_mb "$ram_kb" "$disk_kb" "$free_kb")"
+  log "Swap check: RAM $((ram_kb/1024))MB, disk $((disk_kb/1024))MB, free $((free_kb/1024))MB, swap now $((swap_kb/1024))MB, target ${target_mb}MB"
+  if [ "$disk_kb" -lt 6291456 ]; then
+    warn "Very small disk (<6GB): lightweight mode, swap capped at 512MB - enlarge disk to 10GB for the 2GB swap target"
+  fi
+  if [ "${target_mb:-0}" -eq 0 ]; then
+    warn "No safe room for swap without filling the disk - continuing lightweight, no swap forced"
+    return 0
+  fi
+  if [ "$swap_kb" -ge $((target_mb * 1024 * 9 / 10)) ]; then
+    log "Swap already at/above target - keeping existing swap"
+    return 0
+  fi
+  # Grow/create /swapfile only when safe: if an active smaller swapfile is
+  # heavily used and RAM headroom is low, keep it and let disk-guard retry.
+  if [ -f /swapfile ] && grep -q '^/swapfile ' /proc/swaps 2>/dev/null; then
+    local used_kb avail_kb
+    used_kb=$(awk '/SwapTotal/{t=$2} /SwapFree/{f=$2} END{print (t-f)+0}' /proc/meminfo)
+    avail_kb=$(awk '/MemAvailable/{print $2+0}' /proc/meminfo)
+    if [ "$used_kb" -gt 262144 ] && [ "$avail_kb" -lt $((used_kb + 524288)) ]; then
+      warn "Swap below target but in use with low RAM headroom - keeping current swap, disk-guard will retry"
+      return 0
     fi
+    swapoff /swapfile 2>/dev/null || { warn "Could not swapoff existing swapfile - keeping current swap"; return 0; }
+  fi
+  log "Creating/resizing swap file to ${target_mb}MB"
+  if ! fallocate -l "${target_mb}M" /swapfile 2>/dev/null; then
+    dd if=/dev/zero of=/swapfile bs=1M count="$target_mb" status=none 2>/dev/null || true
+  fi
+  if chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+    grep -q '^/swapfile ' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    log "Swap active: $(awk '/SwapTotal/{print int($2/1024)}' /proc/meminfo)MB (target ${target_mb}MB)"
+  else
+    warn "Could not activate swap (common on containerized VPS) - continuing without forcing"
+    grep -q '^/swapfile ' /proc/swaps 2>/dev/null || rm -f /swapfile
   fi
   return 0
 }
@@ -1085,6 +1280,7 @@ cmd_install() {
   systemctl start "$SERVICE_NAME"
   health_check || die "Panel failed the health check — see: journalctl -u $SERVICE_NAME"
   configure_watchdog
+  configure_disk_guard
   log "Panel tools: downloaded automatically by the panel for paid plans (boot sync + in-panel modal); free plans download nothing"
   register_with_master
   # SSH/mail hardening runs AFTER registration: disabling password SSH
@@ -1140,6 +1336,8 @@ cmd_update() {
   cp -a "$INSTALL_DIR" "$backup"
   deploy_package "$tarball" "$INSTALL_DIR"
   configure_watchdog
+  configure_disk_guard
+  ensure_swap
   local saved_profile; saved_profile="$(python3 -c 'import json;print(json.load(open("/etc/hostpanel/config.json")).get("node_profile","full"))' 2>/dev/null || echo full)"
   case "$saved_profile" in ns) ENABLE_PHP=0 ;; esac
   if [ "$ENABLE_PHP" = "1" ]; then ensure_php_fpm; fi
@@ -1156,8 +1354,12 @@ cmd_update() {
       health_check && log "Rollback OK (watchdog snapshot) — previous version restored" \
         || die "Rollback also failed — manual intervention needed (backup: $backup)"
     else
+      # Rollback pastreaza starea locala curenta peste backup-ul vechi.
+      local rb_hold; rb_hold="$(mktemp -d "$(dirname "$INSTALL_DIR")/.hostpanel-state.XXXXXX")"
+      hp_local_state hold "$INSTALL_DIR" "$rb_hold" >/dev/null || true
       rm -rf "$INSTALL_DIR"
       mv "$backup" "$INSTALL_DIR"
+      hp_local_state restore "$INSTALL_DIR" "$rb_hold" >/dev/null && rm -rf "$rb_hold" || warn "Rollback local-state restore incomplete - hold kept at $rb_hold"
       systemctl restart "$SERVICE_NAME"
       health_check && log "Rollback OK — previous version restored" \
         || die "Rollback also failed — manual intervention needed (backup: $backup)"
