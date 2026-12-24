@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-24.670"
+INSTALLER_VERSION="2026-12-24.671"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -378,7 +378,7 @@ install_dependencies() {
     if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then pkgs="$pkgs $p"; else warn "Optional package $p has no candidate — skipping"; fi
   done
   if [ "$OS_ID" = "debian" ]; then pkgs="$pkgs mariadb-server"; else pkgs="$pkgs mysql-server"; fi
-  if [ "$ENABLE_MAIL" = "1" ]; then pkgs="$pkgs postfix dovecot-core dovecot-imapd dovecot-pop3d"; fi
+  if [ "$ENABLE_MAIL" = "1" ]; then pkgs="$pkgs postfix dovecot-core dovecot-imapd dovecot-pop3d opendkim opendkim-tools roundcube-core roundcube-sqlite3 php-sqlite3"; fi
   if [ "$ENABLE_BIND" = "1" ]; then
     cand="$(apt-cache policy bind9-utils 2>/dev/null | awk '/Candidate:/{print $2}')"
     if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then pkgs="$pkgs bind9 bind9-utils"; else pkgs="$pkgs bind9 bind9utils"; fi
@@ -900,6 +900,18 @@ server {
         return 404;
     }
 
+    # Webmail: /roundcube pe domeniul panoului/IP redirecteaza la
+    # https://mail.<domeniul contului>/roundcube/?_user=<email>
+    # (doar utilizatorul precompletat, parola nu intra in URL)
+    location = /roundcube {
+        if ($arg__user ~* "@([a-z0-9][a-z0-9.-]*\.[a-z]{2,})$") { return 302 https://mail.$1/roundcube/?_user=$arg__user; }
+        return 404;
+    }
+    location /roundcube/ {
+        if ($arg__user ~* "@([a-z0-9][a-z0-9.-]*\.[a-z]{2,})$") { return 302 https://mail.$1/roundcube/?_user=$arg__user; }
+        return 404;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:$PANEL_PORT;
         proxy_http_version 1.1;
@@ -923,6 +935,116 @@ EOF
   fi
 }
 
+
+# Mail stack complet: Postfix virtual + Dovecot passwd-file + OpenDKIM +
+# Roundcube (webmail https://mail.<domeniu>/roundcube/). Rulat la install
+# si la update, ca slave-urile vechi (fara Roundcube/OpenDKIM) sa primeasca
+# ruta de webmail si DKIM-ul publicat in zona ns3/ns4.
+ensure_mail_webmail() {
+  [ "$ENABLE_MAIL" = "1" ] || return 0
+  if ! command -v opendkim-genkey >/dev/null 2>&1 || { [ ! -f /var/lib/roundcube/public_html/index.php ] && [ ! -f /usr/share/roundcube/index.php ]; }; then
+    log "Installing Roundcube + OpenDKIM (webmail/DKIM)…"
+    hp_apt_update || true
+    hp_apt_install roundcube-core roundcube-sqlite3 php-sqlite3 opendkim opendkim-tools \
+      || warn "Roundcube/OpenDKIM install failed — panel will retry at startup"
+  fi
+  install -d -m 0755 /etc/dovecot/conf.d /var/mail/vhosts /etc/opendkim/keys
+  if ! grep -q "passwd-file" /etc/dovecot/conf.d/99-hostpanel.conf 2>/dev/null; then
+    cat > /etc/dovecot/conf.d/99-hostpanel.conf <<'EOF'
+disable_plaintext_auth = yes
+ssl = required
+auth_mechanisms = plain login
+
+passdb {
+  driver = passwd-file
+  args = scheme=SHA512-CRYPT /etc/dovecot/users
+}
+
+userdb {
+  driver = passwd-file
+  args = /etc/dovecot/users
+  default_fields = uid=mail gid=mail home=/var/mail/vhosts/%d/%n
+}
+
+service auth {
+  unix_listener /var/spool/postfix/private/auth {
+    mode = 0660
+    user = postfix
+    group = postfix
+  }
+}
+EOF
+  fi
+  touch /etc/dovecot/users /etc/postfix/virtual_domains /etc/postfix/virtual_mailbox
+  chown -R mail:mail /var/mail/vhosts 2>/dev/null || true
+  postmap /etc/postfix/virtual_domains 2>/dev/null || true
+  postmap /etc/postfix/virtual_mailbox 2>/dev/null || true
+  postconf -e "virtual_mailbox_domains=hash:/etc/postfix/virtual_domains" \
+    "virtual_mailbox_maps=hash:/etc/postfix/virtual_mailbox" \
+    "virtual_mailbox_base=/var/mail/vhosts" "virtual_uid_maps=static:8" \
+    "virtual_gid_maps=static:8" "virtual_transport=virtual" \
+    "virtual_minimum_uid=1" "smtpd_sasl_type=dovecot" \
+    "smtpd_sasl_path=private/auth" "smtpd_sasl_auth_enable=yes" \
+    "smtpd_sasl_security_options=noanonymous" \
+    "smtpd_tls_security_level=may" "smtp_tls_security_level=may" \
+    "smtpd_tls_auth_only=yes" \
+    "mynetworks=127.0.0.0/8 [::ffff:127.0.0.0]/104 [::1]/128" || true
+  if command -v opendkim-genkey >/dev/null 2>&1; then
+    touch /etc/opendkim/key.table /etc/opendkim/signing.table
+    [ -f /etc/opendkim/trusted.hosts ] || printf '127.0.0.1\n::1\nlocalhost\n' > /etc/opendkim/trusted.hosts
+    if ! grep -q "^KeyTable" /etc/opendkim.conf 2>/dev/null; then
+      cat > /etc/opendkim.conf <<'EOF'
+Syslog yes
+SyslogSuccess yes
+LogWhy yes
+Canonicalization relaxed/relaxed
+Selector default
+Socket local:/var/spool/postfix/run/opendkim/opendkim.sock
+PidFile /run/opendkim/opendkim.pid
+UserID opendkim
+Mode sv
+SignatureAlgorithm rsa-sha256
+KeyTable /etc/opendkim/key.table
+SigningTable refile:/etc/opendkim/signing.table
+ExternalIgnoreList refile:/etc/opendkim/trusted.hosts
+InternalHosts refile:/etc/opendkim/trusted.hosts
+UMask 0002
+EOF
+    fi
+    install -d -m 0750 -o opendkim -g postfix /var/spool/postfix/run/opendkim /run/opendkim 2>/dev/null || true
+    chown -R opendkim:postfix /etc/opendkim 2>/dev/null || true
+    usermod -aG opendkim postfix 2>/dev/null || true
+    postconf -e "smtpd_milters=unix:run/opendkim/opendkim.sock" \
+      "non_smtpd_milters=unix:run/opendkim/opendkim.sock" \
+      "milter_default_action=accept" "milter_protocol=6" || true
+    systemctl enable opendkim >/dev/null 2>&1 || true
+    systemctl restart opendkim || warn "opendkim restart failed"
+  fi
+  if [ -d /etc/roundcube ] && ! grep -q "hostpanel-webmail" /etc/roundcube/config.inc.php 2>/dev/null; then
+    local rc_des_key
+    rc_des_key="$(openssl rand -hex 12 2>/dev/null || echo hostpanel-webmail-key-24)"
+    [ -s /etc/roundcube/config.inc.php ] || printf '<?php\n' > /etc/roundcube/config.inc.php
+    cat >> /etc/roundcube/config.inc.php <<EOF
+
+// hostpanel-webmail: IMAP/SMTP local, parola doar in sesiunea Roundcube
+\$config['imap_host'] = 'ssl://127.0.0.1:993';
+\$config['imap_conn_options'] = array('ssl' => array('verify_peer' => false, 'verify_peer_name' => false));
+\$config['smtp_host'] = 'tls://127.0.0.1:587';
+\$config['smtp_user'] = '%u';
+\$config['smtp_pass'] = '%p';
+\$config['smtp_conn_options'] = array('ssl' => array('verify_peer' => false, 'verify_peer_name' => false));
+\$config['username_domain'] = '';
+\$config['login_autocomplete'] = 1;
+\$config['des_key'] = '$rc_des_key';
+EOF
+    chown root:www-data /etc/roundcube/config.inc.php 2>/dev/null || true
+    chmod 640 /etc/roundcube/config.inc.php 2>/dev/null || true
+  fi
+  systemctl restart dovecot postfix || warn "dovecot/postfix restart failed"
+  install -d -m 0755 "$CONFIG_DIR"
+  date -Is > "$CONFIG_DIR/.mail-stack-configured" 2>/dev/null || true
+  log "Mail stack ready: webmail https://mail.<domain>/roundcube/ (Roundcube + OpenDKIM)"
+}
 
 harden_ssh_and_mail() {
   # Optional: install a public key passed via HOSTPANEL_SSH_KEY so key-only
@@ -1287,6 +1409,7 @@ cmd_install() {
   # login must never interrupt the installation session before the
   # server is registered with the master.
   harden_ssh_and_mail
+  ensure_mail_webmail
   configure_panel_domain
   systemctl restart "$SERVICE_NAME"
   health_check || die "Panel failed the health check after registration — see: journalctl -u $SERVICE_NAME"
@@ -1339,9 +1462,10 @@ cmd_update() {
   configure_disk_guard
   ensure_swap
   local saved_profile; saved_profile="$(python3 -c 'import json;print(json.load(open("/etc/hostpanel/config.json")).get("node_profile","full"))' 2>/dev/null || echo full)"
-  case "$saved_profile" in ns) ENABLE_PHP=0 ;; esac
+  case "$saved_profile" in ns) ENABLE_PHP=0; ENABLE_MAIL=0 ;; lb|lbns) ENABLE_MAIL=0 ;; esac
   if [ "$ENABLE_PHP" = "1" ]; then ensure_php_fpm; fi
   ensure_bind
+  ensure_mail_webmail
   ensure_sshpass
   backfill_mysql_pass
   systemctl restart "$SERVICE_NAME"
