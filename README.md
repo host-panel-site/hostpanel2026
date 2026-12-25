@@ -30,6 +30,7 @@ The installer downloads the panel package over HTTPS, verifies its SHA256 checks
 ### Email
 - Email accounts on your own domains, with Roundcube webmail over HTTPS
 - Mail server (Postfix/Dovecot) with SPF/DKIM/DMARC authentication
+- Roundcube sending through authenticated SMTP submission (587 STARTTLS), with a deterministic mail hostname/HELO identity for outbound delivery
 - Optional Resend or SMTP relay configuration, with step-by-step help cards in Settings
 
 ### Databases & files
@@ -59,7 +60,7 @@ The installer downloads the panel package over HTTPS, verifies its SHA256 checks
 
 ### Plans & billing
 - Clear plan pricing in the panel, with bring-your-own-server and server-included variants
-- Trial anti-abuse protection: one trial per email, domain, IP and card; after a trial, continuing means upgrading to a paid plan
+- Trial anti-abuse protection: one trial per email, domain, IP and card; unpaid activation/registration is a restricted trial for a maximum of 24 hours (no permanent free plan), then continuing means upgrading to a paid plan
 
 ### Monitoring & security
 - Uptime Monitor: per-site status with 60-second checks and 30-day uptime history

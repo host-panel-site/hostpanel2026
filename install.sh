@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-24.671"
+INSTALLER_VERSION="2026-12-25.673"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -378,7 +378,32 @@ install_dependencies() {
     if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then pkgs="$pkgs $p"; else warn "Optional package $p has no candidate — skipping"; fi
   done
   if [ "$OS_ID" = "debian" ]; then pkgs="$pkgs mariadb-server"; else pkgs="$pkgs mysql-server"; fi
-  if [ "$ENABLE_MAIL" = "1" ]; then pkgs="$pkgs postfix dovecot-core dovecot-imapd dovecot-pop3d opendkim opendkim-tools roundcube-core roundcube-sqlite3 php-sqlite3"; fi
+  if [ "$ENABLE_MAIL" = "1" ]; then
+    pkgs="$pkgs postfix dovecot-core dovecot-imapd dovecot-pop3d"
+    # Roundcube webmail pentru clienti (configurat de panou la primul start:
+    # DB locala + IMAP/SMTP localhost + nginx /roundcube/ pe domeniile client)
+    cand="$(apt-cache policy roundcube-core 2>/dev/null | awk '/Candidate:/{print $2}')"
+    if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
+      pkgs="$pkgs roundcube-core roundcube-mysql roundcube-sqlite3 php-sqlite3"
+      if command -v debconf-set-selections >/dev/null 2>&1; then
+        printf '%s\n' \
+          'roundcube-core roundcube/dbconfig-install boolean false' \
+          'roundcube-core roundcube/dbconfig-reinstall boolean false' \
+          'roundcube-core roundcube/restart-webserver boolean false' \
+          | debconf-set-selections 2>/dev/null || true
+      fi
+    else
+      warn "Optional package roundcube-core has no candidate — panel will retry at startup"
+    fi
+    # OpenDKIM independent de Roundcube: fara opendkim-tools nu se poate
+    # genera cheia DKIM (hostpanel-outbound-mail-v4).
+    cand="$(apt-cache policy opendkim-tools 2>/dev/null | awk '/Candidate:/{print $2}')"
+    if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
+      pkgs="$pkgs opendkim opendkim-tools"
+    else
+      warn "Optional package opendkim-tools has no candidate — panel will retry at startup"
+    fi
+  fi
   if [ "$ENABLE_BIND" = "1" ]; then
     cand="$(apt-cache policy bind9-utils 2>/dev/null | awk '/Candidate:/{print $2}')"
     if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then pkgs="$pkgs bind9 bind9-utils"; else pkgs="$pkgs bind9 bind9utils"; fi
@@ -857,6 +882,47 @@ EOF
   systemctl enable "$SERVICE_NAME"
 }
 
+# Snippet nginx Roundcube (acelasi continut managed ca in panou/scriptul
+# tools/roundcube-ensure.sh, care il actualizeaza la pornire/update).
+ensure_roundcube_nginx_snippet() {
+  local docroot="/var/lib/roundcube/public_html" sock
+  [ -f /usr/share/roundcube/index.php ] && [ ! -f /var/lib/roundcube/public_html/index.php ] && docroot="/usr/share/roundcube"
+  sock="$(ls /run/php/php*-fpm.sock 2>/dev/null | sort -V | tail -1)"
+  [ -n "$sock" ] && sock="unix:$sock" || sock="unix:/run/php/php8.3-fpm.sock"
+  mkdir -p /etc/nginx/snippets /etc/nginx/conf.d
+  cat > /etc/nginx/conf.d/hostpanel-roundcube.conf <<'EOF'
+# HostPanel Roundcube login rate-limit (managed by panel)
+limit_req_zone $binary_remote_addr zone=hp_roundcube:10m rate=30r/m;
+EOF
+  cat > /etc/nginx/snippets/hostpanel-roundcube.conf <<EOF
+# HostPanel Roundcube (managed by panel, do not edit manually)
+location = /roundcube { return 301 /roundcube/; }
+location /roundcube/ {
+    alias $docroot/;
+    index index.php;
+    client_max_body_size 25m;
+    location ~ ^/roundcube/(installer|config|SQL|temp|logs|bin)/ {
+        deny all;
+        return 404;
+    }
+    location ~ ^/roundcube/(.+\\.php)\$ {
+        alias $docroot/\$1;
+        limit_req zone=hp_roundcube burst=10 nodelay;
+        fastcgi_pass $sock;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME \$request_filename;
+        include fastcgi_params;
+        fastcgi_param HTTPS \$https;
+    }
+    location ~* ^/roundcube/(.+\\.(jpg|jpeg|gif|css|png|js|ico|html|xml|txt|woff|woff2|ttf|svg|map))\$ {
+        alias $docroot/\$1;
+        expires 30d;
+        access_log off;
+    }
+}
+EOF
+}
+
 configure_nginx() {
   local _prof="${PROFILE:-full}"
   if [ "$_prof" = "full" ] && [ -f /etc/hostpanel/config.json ]; then _prof="$(python3 -c 'import json;print(json.load(open("/etc/hostpanel/config.json")).get("node_profile","full"))' 2>/dev/null || echo full)"; fi
@@ -882,8 +948,10 @@ EOF
   # certificate for it (see configure_panel_domain after registration).
   # If the client uses their own domain, certbot issues a local certificate.
   local server_name="${PANEL_DOMAIN:-_}"
+  ensure_roundcube_nginx_snippet
   cat > /etc/nginx/sites-available/hostpanel <<EOF
 server {
+    include /etc/nginx/snippets/hostpanel-roundcube.conf; # hostpanel-roundcube
     listen 80;
     server_name $server_name;
     access_log /var/log/nginx/hostpanel-access.log;
@@ -897,18 +965,6 @@ server {
     # Never serve configuration or secret files
     location ~* (_live_config\.json|_users\.json|config\.json|users\.json|\.env|\.pem|\.key)$ {
         deny all;
-        return 404;
-    }
-
-    # Webmail: /roundcube pe domeniul panoului/IP redirecteaza la
-    # https://mail.<domeniul contului>/roundcube/?_user=<email>
-    # (doar utilizatorul precompletat, parola nu intra in URL)
-    location = /roundcube {
-        if ($arg__user ~* "@([a-z0-9][a-z0-9.-]*\.[a-z]{2,})$") { return 302 https://mail.$1/roundcube/?_user=$arg__user; }
-        return 404;
-    }
-    location /roundcube/ {
-        if ($arg__user ~* "@([a-z0-9][a-z0-9.-]*\.[a-z]{2,})$") { return 302 https://mail.$1/roundcube/?_user=$arg__user; }
         return 404;
     }
 
@@ -935,116 +991,6 @@ EOF
   fi
 }
 
-
-# Mail stack complet: Postfix virtual + Dovecot passwd-file + OpenDKIM +
-# Roundcube (webmail https://mail.<domeniu>/roundcube/). Rulat la install
-# si la update, ca slave-urile vechi (fara Roundcube/OpenDKIM) sa primeasca
-# ruta de webmail si DKIM-ul publicat in zona ns3/ns4.
-ensure_mail_webmail() {
-  [ "$ENABLE_MAIL" = "1" ] || return 0
-  if ! command -v opendkim-genkey >/dev/null 2>&1 || { [ ! -f /var/lib/roundcube/public_html/index.php ] && [ ! -f /usr/share/roundcube/index.php ]; }; then
-    log "Installing Roundcube + OpenDKIM (webmail/DKIM)…"
-    hp_apt_update || true
-    hp_apt_install roundcube-core roundcube-sqlite3 php-sqlite3 opendkim opendkim-tools \
-      || warn "Roundcube/OpenDKIM install failed — panel will retry at startup"
-  fi
-  install -d -m 0755 /etc/dovecot/conf.d /var/mail/vhosts /etc/opendkim/keys
-  if ! grep -q "passwd-file" /etc/dovecot/conf.d/99-hostpanel.conf 2>/dev/null; then
-    cat > /etc/dovecot/conf.d/99-hostpanel.conf <<'EOF'
-disable_plaintext_auth = yes
-ssl = required
-auth_mechanisms = plain login
-
-passdb {
-  driver = passwd-file
-  args = scheme=SHA512-CRYPT /etc/dovecot/users
-}
-
-userdb {
-  driver = passwd-file
-  args = /etc/dovecot/users
-  default_fields = uid=mail gid=mail home=/var/mail/vhosts/%d/%n
-}
-
-service auth {
-  unix_listener /var/spool/postfix/private/auth {
-    mode = 0660
-    user = postfix
-    group = postfix
-  }
-}
-EOF
-  fi
-  touch /etc/dovecot/users /etc/postfix/virtual_domains /etc/postfix/virtual_mailbox
-  chown -R mail:mail /var/mail/vhosts 2>/dev/null || true
-  postmap /etc/postfix/virtual_domains 2>/dev/null || true
-  postmap /etc/postfix/virtual_mailbox 2>/dev/null || true
-  postconf -e "virtual_mailbox_domains=hash:/etc/postfix/virtual_domains" \
-    "virtual_mailbox_maps=hash:/etc/postfix/virtual_mailbox" \
-    "virtual_mailbox_base=/var/mail/vhosts" "virtual_uid_maps=static:8" \
-    "virtual_gid_maps=static:8" "virtual_transport=virtual" \
-    "virtual_minimum_uid=1" "smtpd_sasl_type=dovecot" \
-    "smtpd_sasl_path=private/auth" "smtpd_sasl_auth_enable=yes" \
-    "smtpd_sasl_security_options=noanonymous" \
-    "smtpd_tls_security_level=may" "smtp_tls_security_level=may" \
-    "smtpd_tls_auth_only=yes" \
-    "mynetworks=127.0.0.0/8 [::ffff:127.0.0.0]/104 [::1]/128" || true
-  if command -v opendkim-genkey >/dev/null 2>&1; then
-    touch /etc/opendkim/key.table /etc/opendkim/signing.table
-    [ -f /etc/opendkim/trusted.hosts ] || printf '127.0.0.1\n::1\nlocalhost\n' > /etc/opendkim/trusted.hosts
-    if ! grep -q "^KeyTable" /etc/opendkim.conf 2>/dev/null; then
-      cat > /etc/opendkim.conf <<'EOF'
-Syslog yes
-SyslogSuccess yes
-LogWhy yes
-Canonicalization relaxed/relaxed
-Selector default
-Socket local:/var/spool/postfix/run/opendkim/opendkim.sock
-PidFile /run/opendkim/opendkim.pid
-UserID opendkim
-Mode sv
-SignatureAlgorithm rsa-sha256
-KeyTable /etc/opendkim/key.table
-SigningTable refile:/etc/opendkim/signing.table
-ExternalIgnoreList refile:/etc/opendkim/trusted.hosts
-InternalHosts refile:/etc/opendkim/trusted.hosts
-UMask 0002
-EOF
-    fi
-    install -d -m 0750 -o opendkim -g postfix /var/spool/postfix/run/opendkim /run/opendkim 2>/dev/null || true
-    chown -R opendkim:postfix /etc/opendkim 2>/dev/null || true
-    usermod -aG opendkim postfix 2>/dev/null || true
-    postconf -e "smtpd_milters=unix:run/opendkim/opendkim.sock" \
-      "non_smtpd_milters=unix:run/opendkim/opendkim.sock" \
-      "milter_default_action=accept" "milter_protocol=6" || true
-    systemctl enable opendkim >/dev/null 2>&1 || true
-    systemctl restart opendkim || warn "opendkim restart failed"
-  fi
-  if [ -d /etc/roundcube ] && ! grep -q "hostpanel-webmail" /etc/roundcube/config.inc.php 2>/dev/null; then
-    local rc_des_key
-    rc_des_key="$(openssl rand -hex 12 2>/dev/null || echo hostpanel-webmail-key-24)"
-    [ -s /etc/roundcube/config.inc.php ] || printf '<?php\n' > /etc/roundcube/config.inc.php
-    cat >> /etc/roundcube/config.inc.php <<EOF
-
-// hostpanel-webmail: IMAP/SMTP local, parola doar in sesiunea Roundcube
-\$config['imap_host'] = 'ssl://127.0.0.1:993';
-\$config['imap_conn_options'] = array('ssl' => array('verify_peer' => false, 'verify_peer_name' => false));
-\$config['smtp_host'] = 'tls://127.0.0.1:587';
-\$config['smtp_user'] = '%u';
-\$config['smtp_pass'] = '%p';
-\$config['smtp_conn_options'] = array('ssl' => array('verify_peer' => false, 'verify_peer_name' => false));
-\$config['username_domain'] = '';
-\$config['login_autocomplete'] = 1;
-\$config['des_key'] = '$rc_des_key';
-EOF
-    chown root:www-data /etc/roundcube/config.inc.php 2>/dev/null || true
-    chmod 640 /etc/roundcube/config.inc.php 2>/dev/null || true
-  fi
-  systemctl restart dovecot postfix || warn "dovecot/postfix restart failed"
-  install -d -m 0755 "$CONFIG_DIR"
-  date -Is > "$CONFIG_DIR/.mail-stack-configured" 2>/dev/null || true
-  log "Mail stack ready: webmail https://mail.<domain>/roundcube/ (Roundcube + OpenDKIM)"
-}
 
 harden_ssh_and_mail() {
   # Optional: install a public key passed via HOSTPANEL_SSH_KEY so key-only
@@ -1077,6 +1023,209 @@ EOF
   fi
   sshd -t && systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
 
+
+# SMTP submission v3 (2026-12-25): Roundcube trimite prin
+# tls://127.0.0.1:587, dar serviciul "submission" din master.cf e implicit
+# comentat in Ubuntu -> "SMTP Error: Connection to server failed".
+# Asiguram idempotent submission 587 + submissions 465, cu backup,
+# postfix check si rollback la esec. Acelasi bloc ca in panou (server.js).
+ensure_postfix_submission() {
+  [ -f /etc/postfix/master.cf ] || return 0
+  python3 - <<'PYEOF_SUB'
+import os, shutil, subprocess, sys, time
+path = '/etc/postfix/master.cf'
+cur = open(path).read()
+block = """# hostpanel-submission-v3 (managed by panel, do not edit manually)
+submission inet n       -       y       -       -       smtpd
+  -o syslog_name=postfix/submission
+  -o smtpd_tls_security_level=encrypt
+  -o smtpd_sasl_auth_enable=yes
+  -o smtpd_tls_auth_only=yes
+  -o smtpd_relay_restrictions=permit_sasl_authenticated,reject
+  -o milter_macro_daemon_name=ORIGINATING
+submissions inet n       -       y       -       -       smtpd
+  -o syslog_name=postfix/submissions
+  -o smtpd_tls_wrappermode=yes
+  -o smtpd_sasl_auth_enable=yes
+  -o smtpd_relay_restrictions=permit_sasl_authenticated,reject
+  -o milter_macro_daemon_name=ORIGINATING
+"""
+lines = cur.split('\n'); out = []; i = 0
+import re
+while i < len(lines):
+    line = lines[i]
+    if line.startswith('# hostpanel-submission-v3'):
+        i += 1; continue
+    if re.match(r'\s*#?\s*submissions?\s+inet\s', line):
+        i += 1
+        while i < len(lines) and re.match(r'\s*#?\s*-o\s', lines[i]):
+            i += 1
+        continue
+    out.append(line); i += 1
+base = re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).rstrip('\n')
+nxt = base + '\n\n' + block
+if nxt == cur:
+    print('submission deja asigurat'); sys.exit(0)
+os.makedirs('/opt/hostpanel/backups', exist_ok=True)
+bak = '/opt/hostpanel/backups/postfix-master.cf.bak-' + str(int(time.time()))
+shutil.copy2(path, bak)
+open(path, 'w').write(nxt)
+r = subprocess.run(['postfix', 'check'], capture_output=True, text=True)
+if r.returncode != 0:
+    shutil.copy2(bak, path)
+    print('postfix check esuat, rollback:', (r.stdout + r.stderr)[:300]); sys.exit(1)
+print('submission 587 + submissions 465 asigurate')
+PYEOF_SUB
+  # Certificat TLS pentru STARTTLS (snakeoil sau generat local)
+  local cert key
+  cert="$(postconf -h smtpd_tls_cert_file 2>/dev/null || true)"
+  key="$(postconf -h smtpd_tls_key_file 2>/dev/null || true)"
+  if [ -z "$cert" ] || [ ! -f "$cert" ] || [ -z "$key" ] || [ ! -f "$key" ]; then
+    if [ -f /etc/ssl/certs/ssl-cert-snakeoil.pem ] && [ -f /etc/ssl/private/ssl-cert-snakeoil.key ]; then
+      postconf -e "smtpd_tls_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem" "smtpd_tls_key_file=/etc/ssl/private/ssl-cert-snakeoil.key" || true
+    else
+      openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout /etc/postfix/hostpanel-smtp.key -out /etc/postfix/hostpanel-smtp.pem -subj "/CN=localhost" >/dev/null 2>&1 || true
+      chmod 600 /etc/postfix/hostpanel-smtp.key 2>/dev/null || true
+      postconf -e "smtpd_tls_cert_file=/etc/postfix/hostpanel-smtp.pem" "smtpd_tls_key_file=/etc/postfix/hostpanel-smtp.key" || true
+    fi
+  fi
+  # Config Roundcube SMTP v3 (bloc final, castiga peste valorile vechi)
+  local rc_f
+  for rc_f in /etc/roundcube/hostpanel.inc.php /etc/roundcube/config.inc.php; do
+    if [ -f "$rc_f" ] && ! grep -q 'hostpanel-webmail-smtp-v3' "$rc_f" 2>/dev/null; then
+      mkdir -p /opt/hostpanel/backups
+      cp -a "$rc_f" "/opt/hostpanel/backups/roundcube-smtp-v3-$(basename "$rc_f").bak-$(date +%s)" 2>/dev/null || true
+      cat >> "$rc_f" <<'EOF_RC3'
+
+// hostpanel-webmail-smtp-v3: SMTP submission local 587 STARTTLS
+$config['imap_host'] = 'ssl://127.0.0.1:993';
+$config['imap_conn_options'] = array('ssl' => array('verify_peer' => false, 'verify_peer_name' => false));
+$config['smtp_host'] = 'tls://127.0.0.1:587';
+$config['smtp_user'] = '%u';
+$config['smtp_pass'] = '%p';
+$config['smtp_conn_options'] = array('ssl' => array('verify_peer' => false, 'verify_peer_name' => false));
+$config['force_https'] = true;
+$config['use_https'] = true;
+EOF_RC3
+      chown root:www-data "$rc_f" 2>/dev/null || true
+      chmod 640 "$rc_f" 2>/dev/null || true
+    fi
+  done
+}
+
+# Outbound mail v4 (2026-12-25, hostpanel-outbound-mail-v4): identitate
+# Postfix FQDN determinista (myhostname/smtp_helo_name/mailname), altfel
+# Postfix mosteneste hostname-ul VPS-ului (ex. "test") si Gmail respinge
+# mailul. Acelasi algoritm ca hpEnsurePostfixIdentity din panou (server.js):
+# master cu FQDN valid existent nu se schimba; clientul primeste
+# mail.<domeniu mailbox primar>, altfel hostname-ul panoului. Backup,
+# postfix check, rollback, restart doar daca s-a schimbat ceva.
+ensure_postfix_identity() {
+  [ -f /etc/postfix/main.cf ] || return 0
+  HP_PANEL_DOMAIN="${PANEL_DOMAIN:-}" python3 - <<'PYEOF_ID'
+import json, os, re, shutil, subprocess, sys, time
+DOMAIN_RE = re.compile(r'^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$')
+def valid_fqdn(h):
+    h = (h or '').strip().lower().rstrip('.')
+    return bool(DOMAIN_RE.match(h)) and not re.search(r'\.(invalid|local|example|test|localhost)$', h)
+def postconf(names):
+    try:
+        out = subprocess.run(['postconf', '-h'] + names, capture_output=True, text=True, timeout=15).stdout.split('\n')
+    except Exception:
+        out = []
+    return {n: (out[i].strip() if i < len(out) else '') for i, n in enumerate(names)}
+cfg = {}
+try:
+    cfg = json.load(open('/etc/hostpanel/config.json'))
+except Exception:
+    pass
+is_master = not (cfg.get('is_slave') is True or (cfg.get('master_url') and cfg.get('owner_username')))
+panel_host = (os.environ.get('HP_PANEL_DOMAIN') or cfg.get('panel_domain') or '').strip().lower().rstrip('.')
+counts = {}
+try:
+    for line in open('/etc/dovecot/users'):
+        em = line.split(':')[0].strip().lower()
+        if '@' in em:
+            d = em.split('@', 1)[1]
+            if DOMAIN_RE.match(d):
+                counts[d] = counts.get(d, 0) + 1
+except Exception:
+    pass
+primary = sorted(counts, key=lambda d: (-counts[d], d))[0] if counts else ''
+if not primary:
+    try:
+        zones = sorted(f[3:] for f in os.listdir('/etc/bind/zones')
+                       if f.startswith('db.') and DOMAIN_RE.match(f[3:])
+                       and f[3:] != panel_host and not re.match(r'^(mail|webmail|ns\d+)\.', f[3:]))
+        primary = zones[0] if zones else ''
+    except Exception:
+        pass
+cur = postconf(['myhostname', 'smtp_helo_name', 'mydomain', 'myorigin', 'mydestination', 'smtpd_banner', 'inet_protocols'])
+existing = cur['myhostname'].strip().lower().rstrip('.')
+if is_master and valid_fqdn(existing):
+    hostname = existing
+elif primary:
+    hostname = 'mail.' + primary
+elif valid_fqdn(panel_host):
+    hostname = panel_host
+elif valid_fqdn(existing):
+    hostname = existing
+else:
+    print('identitate outbound: niciun hostname FQDN determinabil, nu schimb nimic')
+    sys.exit(1)
+domain = hostname[5:] if hostname.startswith('mail.') and DOMAIN_RE.match(hostname[5:]) else \
+    (cur['mydomain'].lower() if valid_fqdn(cur['mydomain']) else '.'.join(hostname.split('.')[1:]))
+desired = {
+    'myhostname': hostname,
+    'smtp_helo_name': hostname,
+    'mydomain': domain,
+    'myorigin': domain,
+    'mydestination': '$myhostname, localhost.$mydomain, localhost',
+    'smtpd_banner': '$myhostname ESMTP $mail_name (Ubuntu)',
+    'inet_protocols': 'ipv4',
+}
+expanded = dict(desired)
+expanded['mydestination'] = hostname + ', localhost.' + domain + ', localhost'
+changed = []
+for k, v in desired.items():
+    # postconf -h intoarce $referintele neexpandate: acceptam sablonul sau forma expandata
+    if k == 'smtpd_banner':
+        if not (cur[k].startswith(hostname + ' ESMTP ') or cur[k].startswith('$myhostname ESMTP')):
+            changed.append(k)
+    elif cur[k] != v and cur[k] != expanded[k]:
+        changed.append(k)
+try:
+    mailname = open('/etc/mailname').read().strip().lower()
+except Exception:
+    mailname = ''
+if not changed and mailname == hostname:
+    print('identitate outbound deja asigurata: ' + hostname)
+    sys.exit(0)
+os.makedirs('/opt/hostpanel/backups', exist_ok=True)
+stamp = str(int(time.time()))
+bak = '/opt/hostpanel/backups/postfix-main.cf.bak-' + stamp
+shutil.copy2('/etc/postfix/main.cf', bak)
+if mailname:
+    open('/opt/hostpanel/backups/mailname.bak-' + stamp, 'w').write(mailname + '\n')
+if changed:
+    subprocess.run(['postconf', '-e'] + [k + '=' + desired[k] for k in changed], capture_output=True, text=True)
+open('/etc/mailname', 'w').write(hostname + '\n')
+r = subprocess.run(['postfix', 'check'], capture_output=True, text=True)
+if r.returncode != 0:
+    shutil.copy2(bak, '/etc/postfix/main.cf')
+    if mailname:
+        open('/etc/mailname', 'w').write(mailname + '\n')
+    print('postfix check esuat, rollback identitate:', (r.stdout + r.stderr)[:300])
+    sys.exit(1)
+after = postconf(['myhostname', 'smtp_helo_name'])
+if after['myhostname'] != hostname or after['smtp_helo_name'] != hostname:
+    print('verificare identitate esuata:', after)
+    sys.exit(1)
+subprocess.run(['systemctl', 'restart', 'postfix'], capture_output=True, text=True)
+print('identitate outbound asigurata: myhostname/smtp_helo_name/mailname=' + hostname)
+PYEOF_ID
+}
+
   if [ "$ENABLE_MAIL" = "1" ]; then
     log "Hardening mail (Dovecot: no plaintext auth; Postfix: TLS)…"
     install -d -m 0755 /etc/dovecot/conf.d
@@ -1085,6 +1234,8 @@ disable_plaintext_auth = yes
 ssl = required
 EOF
     postconf -e "smtpd_tls_security_level=may" "smtp_tls_security_level=may" "smtpd_tls_auth_only=yes" || true
+    ensure_postfix_submission || warn "SMTP submission ensure failed"
+    ensure_postfix_identity || warn "Postfix outbound identity ensure failed (panel retries at startup)"
     systemctl restart dovecot postfix || true
   fi
 }
@@ -1245,7 +1396,7 @@ health_check() {
 }
 
 # ---------------- commands ----------------
-# Swap + filesystem rule (proprietarul panoului 2026-12-24): Trial client disk is
+# Swap + filesystem rule (Popa Vasile 2026-12-24): Trial client disk is
 # enlarged to 10GB, RAM ~2GB -> swap target 2GB when the disk safely allows.
 # Very small disk (<6GB): never force 2GB (that filled a 4.84GB Trial VPS to
 # 100%); use 512MB or warn lightweight. Larger/master machines: swap scales
@@ -1403,13 +1554,12 @@ cmd_install() {
   health_check || die "Panel failed the health check — see: journalctl -u $SERVICE_NAME"
   configure_watchdog
   configure_disk_guard
-  log "Panel tools: downloaded automatically by the panel for paid plans (boot sync + in-panel modal); free plans download nothing"
+  log "Panel tools: downloaded automatically by the panel for paid plans (boot sync + in-panel modal); unpaid trial is restricted to max 24h" # hpAccountExpiryGuard866
   register_with_master
   # SSH/mail hardening runs AFTER registration: disabling password SSH
   # login must never interrupt the installation session before the
   # server is registered with the master.
   harden_ssh_and_mail
-  ensure_mail_webmail
   configure_panel_domain
   systemctl restart "$SERVICE_NAME"
   health_check || die "Panel failed the health check after registration — see: journalctl -u $SERVICE_NAME"
@@ -1422,11 +1572,11 @@ cmd_install() {
 ----------------------------------------------------------------------
  Panel URL / URL panou : ${PANEL_URL:-https://<subdomain>.panel.host-panel.site}
  Username              : ${OWNER_USERNAME:-<see activation email>}
- Login: use the password you set through the activation email link.
+ Login: use the password you set through the activation email link. Unpaid activation is a restricted trial for max 24 hours; choose a paid plan to continue.
         / Autentificare: parola setată prin linkul din emailul de activare.
 
  Next steps / Pași următori:
-  1. Log in and change nothing else — your plan starts on "free"
+  1. Log in and change nothing else — your plan starts as a restricted trial (max 24 hours, no permanent free plan)
      (1 domain / 1 database / 1 email). Upgrade anytime via Stripe.
   2. Add your first domain and issue its SSL certificate from the panel.
   3. Optional: add your own Resend API key in Settings for panel emails.
@@ -1462,10 +1612,9 @@ cmd_update() {
   configure_disk_guard
   ensure_swap
   local saved_profile; saved_profile="$(python3 -c 'import json;print(json.load(open("/etc/hostpanel/config.json")).get("node_profile","full"))' 2>/dev/null || echo full)"
-  case "$saved_profile" in ns) ENABLE_PHP=0; ENABLE_MAIL=0 ;; lb|lbns) ENABLE_MAIL=0 ;; esac
+  case "$saved_profile" in ns) ENABLE_PHP=0 ;; esac
   if [ "$ENABLE_PHP" = "1" ]; then ensure_php_fpm; fi
   ensure_bind
-  ensure_mail_webmail
   ensure_sshpass
   backfill_mysql_pass
   systemctl restart "$SERVICE_NAME"
@@ -1500,6 +1649,7 @@ cmd_uninstall() {
     die "Uninstall requires interactive confirmation"
   fi
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  pkill -f "/opt/hostpanel/tools/wp-audit/server.js" 2>/dev/null || true # hostpanel-wp-audit pornit de panou
   systemctl disable "$SERVICE_NAME" 2>/dev/null || true
   rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
   rm -f /etc/nginx/sites-enabled/hostpanel /etc/nginx/sites-available/hostpanel
