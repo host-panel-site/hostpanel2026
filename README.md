@@ -1,6 +1,8 @@
 # HostPanel — Client Hosting Control Panel
 
-HostPanel is a self-hosted client hosting control panel for Ubuntu/Debian servers. From one clean web dashboard you manage your websites, domains, DNS, SSL, email, databases, files and backups — with a built-in site builder and Muse AI agent integration through MCP. The panel interface is available in Romanian and English.
+HostPanel is a self-hosted client hosting control panel for Ubuntu/Debian VPS servers. From one web dashboard you manage websites, domains, DNS, SSL, email, databases, files, backups, cron jobs and FTP — with Website Builder AI, an adaptive CMS, WordPress Audit & Repair, support tools and Muse AI integration through MCP.
+
+The panel interface is available in **Romanian and English (RO/EN)**, with an explicit language selector. The current verified stable panel release is **2.1.1.1004**. The installer in this repository is **2026-12-27.674** and downloads the current signed HostPanel package during installation or update.
 
 **Website:** https://host-panel.online
 
@@ -12,66 +14,163 @@ Run on a fresh Ubuntu 22.04/24.04 or Debian 12 VPS as root:
 curl -sSL https://raw.githubusercontent.com/host-panel-site/hostpanel2026/main/install.sh | bash
 ```
 
-The installer downloads the panel package over HTTPS, verifies its SHA256 checksum and signed manifest, installs the system dependencies, and runs detached so an SSH disconnect cannot kill the installation. Progress is logged to `/var/log/hostpanel-install.log`.
+The installer:
 
-## What the client panel includes
+- downloads the panel package over HTTPS;
+- verifies the SHA256 checksum and the signed package manifest;
+- installs and configures the required system services;
+- generates installation-specific secrets on the server;
+- configures Nginx descriptor/connection limits for busy panels and websites;
+- runs detached so an SSH disconnect does not kill the installation;
+- writes progress to `/var/log/hostpanel-install.log`;
+- supports verified updates with health checks and rollback.
 
-### Websites & domains
-- Websites, domains and subdomains served by Nginx + PHP-FPM
-- Per-site settings, redirects and PHP configuration from the dashboard
-- Built-in site builder / CMS for static sites
-- SEO tools: sitemaps, meta tags, canonical and hreflang handling
-- Automatic clean sitemap regeneration and IndexNow notification after site repairs and publications
+## Website Builder AI
 
-### DNS & SSL
-- Own DNS server for your panel, with editable records and the full zone generated automatically (A/www, MX, SPF, DKIM, DMARC)
-- Automatic SSL certificates (Let's Encrypt) with automatic renewal, including `mail.` and `webmail.` hostnames
+Website Builder AI is the built-in route for creating a complete website from a prompt/chat workflow:
 
-### Email
-- Email accounts on your own domains, with Roundcube webmail over HTTPS
-- Mail server (Postfix/Dovecot) with SPF/DKIM/DMARC authentication
-- Roundcube sending through authenticated SMTP submission (587 STARTTLS), with a deterministic mail hostname/HELO identity for outbound delivery
-- Optional Resend or SMTP relay configuration, with step-by-step help cards in Settings
+- Romanian and English panel/builder experience;
+- explicit site-type choice: one-page website with admin, multipage website with admin, online shop, or portal;
+- prompt-first creation, with optional example/old-site links for importing real business data and photos;
+- live preview while the site is being built;
+- saved/resumable projects;
+- preview publication before final domain publication;
+- final publication to the client domain after checks and final approval;
+- SEO metadata, Open Graph data, sitemap and robots handling;
+- contact forms and domain mailbox creation at final publication;
+- help/tooltips for the builder and panel tools.
 
-### Databases & files
-- MySQL/MariaDB databases and database users
-- Web file manager for your site files
-- Backups with retention, including Dropbox backup help in Settings
+### Template galleries
 
-### Muse AI agent integration (MCP)
-- Built-in MCP server: connect your Muse agent and let it help administer your panel — sites, files, DNS, SSL, email, logs and health checks
-- Scoped access tokens, so an agent only gets the tools it needs
-- Mail tools for agents: read inboxes, send and reply from your panel mailboxes
-- Safe concurrent work: per-file write locks with atomic writes and a serialized publish queue
+The builder includes separate galleries for:
 
-### Google Search Console & Bing Webmaster Tools
-- Dedicated Tools cards for Google Search Console and Bing Webmaster Tools, opening statistics pages with clicks, impressions, CTR, position, queries, pages, sitemaps, indexing errors and recommendations
-- Connect your own Google/Bing accounts from Settings; credentials stay server-side and each installation only sees its own properties
-- Safe technical SEO repairs can run automatically, with backup, live verification, sitemap/IndexNow update and an admin email report
+- **presentation websites** — 360 displayed models across 30 categories;
+- **online shops** — 99 displayed models across 15 categories;
+- **portals** — 54 displayed models across 18 categories.
 
-### Hosted-site scanning
-- Periodic scanning of your hosted websites for technical SEO, sitemap/robots, canonical, SSL and broken-link problems
-- Safe technical issues are repaired automatically and reported by email; impactful changes ask for your acceptance first
+That is **513 displayed templates** in the verified gallery. Each gallery opens only its own site type. A chosen template is cloned and personalized while preserving its design and the requested site type.
 
-### WordPress Audit & Repair
-- Audit your WordPress sites for core/plugin/theme vulnerabilities, malware indicators and configuration issues
-- Repair directly on the site, with quarantine and post-repair verification
-- Wordfence vulnerability data with your own free API key, configured from Settings
+Template models include complete site structure rather than a single landing page: navigation, generated pages, Blog, Gallery where applicable, FAQ, legal pages, GDPR/cookie consent, contact/map/form and footer. Shops include catalog/product/cart/checkout-demo/account flows; portals include listings, search/filters, details, favorites, publishing flow and dashboard concepts.
 
-### Plans & billing
-- Clear plan pricing in the panel, with bring-your-own-server and server-included variants
-- Trial anti-abuse protection: one trial per email, domain, IP and card; unpaid activation/registration is a restricted trial for a maximum of 24 hours (no permanent free plan), then continuing means upgrading to a paid plan
+> RO/EN support is built into the panel and builder. A final hardcoded sentence-by-sentence English pass for every template interior is being verified separately, so this README does not claim that every template sentence is already final in English.
 
-### Monitoring & security
-- Uptime Monitor: per-site status with 60-second checks and 30-day uptime history
-- Health watchdog with automatic restart, rollback that preserves your local client data, and log rotation
-- Anti-bot and scanner rate limits, brute-force protection and login rate limiting
-- Automatic updates with signed packages, staged rollout and rollback
+## Adaptive CMS
+
+The CMS adapts to the chosen template instead of forcing the template into a generic admin design:
+
+- company data, logo/images, contact details and phones;
+- homepage sections and slideshow;
+- services, portfolio and photo gallery;
+- pages, FAQ, About and legal pages;
+- Blog editor with articles, images, categories/tags, metadata and publication state;
+- SEO/LLM readiness, Open Graph image handling, sitemap, robots and `llms.txt`;
+- design/colors and section ordering;
+- visitor counter and visit statistics;
+- edits saved in admin are reflected on the public website;
+- admin access from the builder preview and from the published site's `/admin/` route.
+
+### Shop and portal CMS dashboards
+
+Online shops and portals have dedicated RO/EN administration dashboards:
+
+- shop products, categories, orders, customers/users, coupons, delivery, pages, Blog, theme, integrations, emails, reports, settings and journal;
+- portal listings, categories, users, messages, packages, pages, Blog, theme, integrations, emails, reports, settings and journal;
+- dashboard cards/graphs, recent activity and operational summaries;
+- seed data, colors, font and logo taken from the chosen template;
+- product/listing changes reflected on the storefront/portal frontend.
+
+## Websites, domains, DNS and SSL
+
+- Websites, domains and subdomains served by Nginx + PHP-FPM;
+- per-site settings, redirects and PHP configuration;
+- built-in DNS management with automatically generated zones and editable records;
+- A/www, MX, SPF, DKIM and DMARC records;
+- automatic Let's Encrypt SSL certificates and renewal;
+- SSL for website, `mail.` and `webmail.` hostnames where applicable;
+- uptime/status checks and SSL expiry visibility.
+
+## Email
+
+- Email accounts on your own domains;
+- Postfix/Dovecot mail stack;
+- Roundcube webmail over HTTPS;
+- authenticated SMTP submission on port 587 with STARTTLS;
+- SPF, DKIM and DMARC authentication;
+- deterministic mail hostname/HELO identity for outbound delivery;
+- optional Resend or SMTP relay configuration with in-panel help;
+- mailbox creation for a published website domain.
+
+## Databases, files, backups, cron and FTP
+
+- MySQL/MariaDB databases and database users;
+- web file manager for website files;
+- backups with retention and Dropbox backup help in Settings;
+- cron job management;
+- FTP account management;
+- disk guard, log rotation and safe cleanup/retention;
+- package/version retention that protects the stable release and rollback copies.
+
+## WordPress Audit & Repair
+
+- Audit WordPress core, plugins, themes, users, files and database indicators;
+- vulnerability information through Wordfence data with your own API key;
+- repair directly on the site, with quarantine and post-repair verification;
+- sensitive actions, such as XML-RPC disabling and major upgrades, require separate confirmation;
+- audit results grouped by severity with repair actions where safe.
+
+## Support in Romanian and English
+
+- Live support and support tickets inside the panel;
+- support email handling through the same assistance flow;
+- answers in the client's language, Romanian or English;
+- step-by-step help for Website Builder, CMS, shops, portals and panel functions;
+- escalation for prices, manual payments, negotiations, signings, security/credential matters and other decisions that need the owner.
+
+## Muse AI integration through MCP
+
+HostPanel includes an MCP server so a Muse agent can help administer the client's own panel:
+
+- connect Muse to the panel MCP endpoint;
+- help with websites, Website Builder, files, DNS, SSL, email, databases, logs and health checks;
+- scoped/revocable access tokens, so an agent receives only the tools it needs;
+- read-only monitoring scope for agents: health, incidents, logs, service status, SSL/uptime, mail queue, processes, ports and PHP-FPM status, without ban/restart/write/publish permissions;
+- secure one-time claim flow for delivering a permanent scoped token to the owner for entry into the agent's secure connection form;
+- mail tools for reading inboxes and sending/replying from panel mailboxes where the token scope allows it;
+- per-file write locks, atomic writes and a serialized publish queue for safer concurrent work;
+- MCP rate limiting configured for normal multi-agent panel use.
+
+Secrets are generated and stored server-side. They are not included in this repository or in the public installer.
+
+## Google Search Console, Bing, SEO and uptime
+
+- Dedicated Tools cards for Google Search Console and Bing Webmaster Tools;
+- clicks, impressions, CTR, position, queries, pages, sitemaps and indexing information;
+- connect your own Google/Bing accounts from Settings; credentials stay server-side and each installation sees only its own properties;
+- hosted-site scanning for technical SEO, sitemap/robots, canonical, SSL and broken-link problems;
+- safe technical SEO repairs with backup, live verification, sitemap/IndexNow update and an admin email report;
+- impactful changes ask for acceptance first;
+- Uptime Monitor with per-site status, frequent checks and history.
+
+## Monitoring and security
+
+- Health watchdog with automatic restart and rollback that preserves local client data;
+- brute-force protection, login rate limiting and anti-bot/scanner limits;
+- permanent IP banning for confirmed attackers where the owner/admin scope allows it;
+- log analysis for panel, Nginx, mail, authentication, MySQL and system services;
+- automatic signed updates with staged rollout and rollback;
+- Nginx file-descriptor and connection limits configured by the installer;
+- trial anti-abuse protection: one trial per email, domain, IP and card; unpaid activation/registration is a restricted trial for a maximum of 24 hours, with no permanent free plan.
+
+## Plans
+
+The panel shows clear plan pricing, including bring-your-own-server and server-included variants where offered. Website design/package payments that are agreed manually remain owner decisions; the panel workflow does not block a final approved website publication on a separate design-payment confirmation gate.
 
 ## Requirements
 
-- Ubuntu 22.04/24.04 or Debian 12, root access
-- 1 GB RAM minimum (2 GB recommended), 5 GB free disk
+- Ubuntu 22.04/24.04 or Debian 12;
+- root access;
+- 1 GB RAM minimum, 2 GB recommended;
+- 5 GB free disk minimum.
 
 ## Support
 

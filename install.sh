@@ -13,7 +13,7 @@
 #   install.sh uninstall  remove HostPanel (with confirmation)
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-25.673"
+INSTALLER_VERSION="2026-12-27.674"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -520,11 +520,11 @@ configure_firewall() {
     ufw allow 53/udp >/dev/null 2>&1 || true
   fi
   if [ "$ENABLE_MAIL" = "1" ]; then
-    for p in 25 110 143 465 587 993 995; do
+    for p in 25 110 143 465 587 2525 993 995; do
       ufw allow "$p/tcp" >/dev/null 2>&1 || true
     done
   fi
-  # NOTE: panel port 3000 binds 127.0.0.1 behind Nginx; 8443 is master-only.
+  # NOTE: panel port 3000 binds 127.0.0.1 behind Nginx; 8443 is reserved for the control service.
   ufw --force enable >/dev/null 2>&1 || warn "ufw enable failed"
   bash /lib/ufw/ufw-init force-reload >/dev/null 2>&1 || true
   systemctl enable fail2ban >/dev/null 2>&1 || true
@@ -805,7 +805,7 @@ deploy_package() { # tarball target_dir
   pkg_version="$(tr -d '[:space:]' < "$src/server/version.txt")"
   # Pastreaza TOATA starea locala a clientului; pachetul aduce doar cod.
   # Instalare noua: nu exista state_hold, deci clientul porneste gol ca date
-  # (GSC Nu implicit in cod, scanare goala, Formulare locale goale).
+  # (GSC Nu implicit in cod, scanare goala, date locale de client goale).
   # Hold-ul e pe acelasi filesystem ca target-ul (mv atomic, nu /tmp).
   if [ -d "$target" ]; then
     state_hold="$(mktemp -d "$(dirname "$target")/.hostpanel-state.XXXXXX")"
@@ -921,6 +921,52 @@ location /roundcube/ {
     }
 }
 EOF
+}
+
+configure_nginx_limits() {
+  # Verified on the production master (2026-12-26): prevent nginx
+  # "Too many open files" failures under panel/site load. Idempotent and
+  # conservative: only these three directives are normalized, with a
+  # timestamped backup and nginx -t validation/rollback on failure.
+  [ -f /etc/nginx/nginx.conf ] || return 0
+  python3 - <<'PYEOF_NGINX_LIMITS'
+import os, re, shutil, subprocess, sys, time
+path = '/etc/nginx/nginx.conf'
+cur = open(path).read()
+new = cur
+# Top-level worker file-descriptor limit.
+if re.search(r'(?m)^\s*worker_rlimit_nofile\s+\d+\s*;', new):
+    new = re.sub(r'(?m)^\s*worker_rlimit_nofile\s+\d+\s*;', 'worker_rlimit_nofile 65535;', new, count=1)
+else:
+    new = re.sub(r'(?m)^(worker_processes\s+[^;]+;\s*)$', r'\1\nworker_rlimit_nofile 65535;', new, count=1)
+    if 'worker_rlimit_nofile 65535;' not in new:
+        new = 'worker_rlimit_nofile 65535;\n' + new
+# Events block connection capacity and accept behavior.
+if re.search(r'worker_connections\s+\d+\s*;', new):
+    new = re.sub(r'worker_connections\s+\d+\s*;', 'worker_connections 4096;', new, count=1)
+elif re.search(r'(?m)^events\s*\{', new):
+    new = re.sub(r'(?m)^(events\s*\{\s*)$', r'\1\n\tworker_connections 4096;', new, count=1)
+if re.search(r'multi_accept\s+(on|off)\s*;', new):
+    new = re.sub(r'multi_accept\s+(on|off)\s*;', 'multi_accept on;', new, count=1)
+elif re.search(r'worker_connections\s+4096\s*;', new):
+    new = re.sub(r'(worker_connections\s+4096\s*;)', r'\1 multi_accept on;', new, count=1)
+if new == cur:
+    print('nginx descriptor limits already configured')
+    sys.exit(0)
+backup = path + '.hostpanel-backup-' + time.strftime('%Y%m%d%H%M%S')
+shutil.copy2(path, backup)
+tmp = path + '.hostpanel-tmp'
+with open(tmp, 'w') as f:
+    f.write(new)
+os.replace(tmp, path)
+test = subprocess.run(['nginx', '-t'], capture_output=True, text=True)
+if test.returncode != 0:
+    shutil.copy2(backup, path)
+    print('nginx -t failed; restored backup ' + backup, file=sys.stderr)
+    print((test.stderr or test.stdout)[-1000:], file=sys.stderr)
+    sys.exit(1)
+print('nginx descriptor limits configured (worker_rlimit_nofile 65535, worker_connections 4096, multi_accept on); backup ' + backup)
+PYEOF_NGINX_LIMITS
 }
 
 configure_nginx() {
@@ -1049,6 +1095,13 @@ submissions inet n       -       y       -       -       smtpd
   -o smtpd_sasl_auth_enable=yes
   -o smtpd_relay_restrictions=permit_sasl_authenticated,reject
   -o milter_macro_daemon_name=ORIGINATING
+2525 inet n       -       y       -       -       smtpd
+  -o syslog_name=postfix/submission2525
+  -o smtpd_tls_security_level=encrypt
+  -o smtpd_sasl_auth_enable=yes
+  -o smtpd_tls_auth_only=yes
+  -o smtpd_relay_restrictions=permit_sasl_authenticated,reject
+  -o milter_macro_daemon_name=ORIGINATING
 """
 lines = cur.split('\n'); out = []; i = 0
 import re
@@ -1056,7 +1109,7 @@ while i < len(lines):
     line = lines[i]
     if line.startswith('# hostpanel-submission-v3'):
         i += 1; continue
-    if re.match(r'\s*#?\s*submissions?\s+inet\s', line):
+    if re.match(r'\s*#?\s*(submissions?|2525)\s+inet\s', line):
         i += 1
         while i < len(lines) and re.match(r'\s*#?\s*-o\s', lines[i]):
             i += 1
@@ -1074,7 +1127,7 @@ r = subprocess.run(['postfix', 'check'], capture_output=True, text=True)
 if r.returncode != 0:
     shutil.copy2(bak, path)
     print('postfix check esuat, rollback:', (r.stdout + r.stderr)[:300]); sys.exit(1)
-print('submission 587 + submissions 465 asigurate')
+print('submission 587 + submissions 465 + alternativ 2525 asigurate')
 PYEOF_SUB
   # Certificat TLS pentru STARTTLS (snakeoil sau generat local)
   local cert key
@@ -1548,6 +1601,7 @@ cmd_install() {
   deploy_package "$tarball" "$INSTALL_DIR"
   configure_systemd
   configure_logrotate_journald
+  configure_nginx_limits
   configure_nginx
   configure_firewall
   systemctl start "$SERVICE_NAME"
@@ -1610,6 +1664,7 @@ cmd_update() {
   deploy_package "$tarball" "$INSTALL_DIR"
   configure_watchdog
   configure_disk_guard
+  configure_nginx_limits
   ensure_swap
   local saved_profile; saved_profile="$(python3 -c 'import json;print(json.load(open("/etc/hostpanel/config.json")).get("node_profile","full"))' 2>/dev/null || echo full)"
   case "$saved_profile" in ns) ENABLE_PHP=0 ;; esac
