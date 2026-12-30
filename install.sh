@@ -1,19 +1,50 @@
 #!/usr/bin/env bash
 # HostPanel v3 installer — Ubuntu 22.04/24.04, Debian 12 (root, on the client VPS)
+#
+# What HostPanel is:
+#   A self-hosted client hosting control panel (Romanian/English) for websites,
+#   domains/subdomains, DNS zones and records, Let's Encrypt SSL, email accounts
+#   and webmail, MySQL/MariaDB databases, files, backups, cron jobs and FTP.
+#   It includes Website Builder AI (one-page with admin, multipage with admin,
+#   or online shop — no portals), an adaptive presentation CMS, a dedicated
+#   online-shop dashboard, WordPress Audit & Repair, support tickets/live help,
+#   Google Search Console/Bing tools, site scanning, uptime monitoring and
+#   Muse AI integration through scoped, revocable MCP tokens.
+#   Current template gallery: 439 models (75 online shops + 364 presentation/
+#   fixed websites). A chosen template is cloned and personalized; client
+#   templates are not added to the public galleries.
+#
+# What this installer does:
+#   - downloads the current signed HostPanel package over HTTPS;
+#   - verifies SHA256 and the signed Ed25519 package manifest before installing;
+#   - installs/configures Nginx, PHP-FPM, MySQL/MariaDB, Postfix/Dovecot,
+#     Roundcube, BIND DNS, firewall, watchdog and the panel service as needed
+#     for the selected profile (full, lb, ns, lbns or clone);
+#   - generates every secret locally on this VPS (files mode 600);
+#   - registers the installation with the master using a signed Ed25519
+#     identity; the client sets their own password through the activation
+#     email — no password is received by, or sent to, the master;
+#   - runs detached so an SSH disconnect does not kill the installation;
+#   - supports verified updates with health checks and automatic rollback.
+#
 # Security rules baked in:
-#   - HTTPS-only downloads with SHA256 verification (install aborts on mismatch)
-#   - No eval of remote code, no cron jobs that download code
-#   - No hardcoded secrets; all secrets generated per installation (files 600)
-#   - Panel bound to 127.0.0.1:3000 behind Nginx; restrictive firewall
-#   - Signed per-installation identity (Ed25519) via the slave-client module
-#   - The MySQL password is NEVER sent to the master; no password is received
+#   - HTTPS-only downloads with SHA256 + signed-manifest verification
+#     (installation aborts on any mismatch);
+#   - no eval of remote code, no cron jobs that download code;
+#   - no hardcoded secrets and no master-only functions in this installer;
+#   - panel bound to 127.0.0.1:3000 behind Nginx; restrictive firewall;
+#   - the MySQL password is NEVER sent to the master.
+#
 # Usage:
 #   install.sh            full installation
 #   install.sh update     verified update with automatic rollback
 #   install.sh uninstall  remove HostPanel (with confirmation)
+# Environment (optional): HOSTPANEL_EMAIL, HOSTPANEL_PANEL_DOMAIN,
+#   HOSTPANEL_PROFILE=full|lb|ns|lbns|clone, HOSTPANEL_MAIL/BIND/PHP=0|1,
+#   HOSTPANEL_NONINTERACTIVE=1 for automated installs.
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-27.674"
+INSTALLER_VERSION="2026-12-30.676"
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -636,11 +667,23 @@ write_panel_config() {
     mysql_pass="$(sed -n 's/^MYSQL_ROOT_PASSWORD=//p' "$CONFIG_DIR/secrets.env" | head -n1)"
   fi
   [ -f "$CONFIG_DIR/config.json" ] && cp "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.hp-preserve" || true
+  # q82-client-defaults: IP real server + IP master + email intern implicit
+  local server_ip_detected="" master_ip_detected=""
+  server_ip_detected="$(hostname -I 2>/dev/null | tr ' ' '\n' | python3 -c 'import sys,ipaddress; ips=[l.strip() for l in sys.stdin if l.strip()]; print(next((i for i in ips if ipaddress.ip_address(i).is_global), ips[0] if ips else ""))' 2>/dev/null || true)"
+  master_ip_detected="$(getent ahostsv4 panel.host-panel.site 2>/dev/null | awk '{print $1; exit}' || true)"
+  [ -n "$master_ip_detected" ] || master_ip_detected="62.171.157.100"
   cat > "$CONFIG_DIR/config.json" <<EOF
 {
   "panel_domain": "$PANEL_DOMAIN",
   "master_url": "$MASTER_URL",
   "owner_email": "$CLIENT_EMAIL",
+  "notification_email": "$CLIENT_EMAIL",
+  "audit_report": {"enabled": true, "hour": 8, "email": "$CLIENT_EMAIL", "timezone": "Europe/Bucharest", "last_sent": ""},
+  "server_ip": "$server_ip_detected",
+  "master_ip": "$master_ip_detected",
+  "email_transport": "internal",
+  "internal_email": true,
+  "resend_optional": true,
   "is_slave": true,
   "bind_host": "127.0.0.1",
   "bind_port": $PANEL_PORT,
@@ -661,6 +704,14 @@ for k,v in new.items():
     if merged.get(k) in (None,"",False): merged[k]=v
 if new.get("mysql_root_pass"): merged["mysql_root_pass"]=new["mysql_root_pass"]
 if os.environ.get("HP_PROFILE_EXPLICIT"): merged["node_profile"]=new["node_profile"]
+# q82: completeaza IP/email implicit fara sa suprascrie setari reale existente
+import ipaddress as _ipa
+def _pub(v):
+    try: return _ipa.ip_address(str(v)).is_global
+    except Exception: return False
+if new.get('server_ip') and not _pub(merged.get('server_ip')): merged['server_ip']=new['server_ip']
+if new.get('master_ip') and not merged.get('master_ip'): merged['master_ip']=new['master_ip']
+merged.setdefault('email_transport','internal'); merged.setdefault('internal_email',True); merged.setdefault('resend_optional',True)
 json.dump(merged,open(sys.argv[1],"w"),indent=2)
 PY
     rm -f "$CONFIG_DIR/config.json.hp-preserve"
@@ -1449,7 +1500,7 @@ health_check() {
 }
 
 # ---------------- commands ----------------
-# Swap + filesystem rule (Popa Vasile 2026-12-24): Trial client disk is
+# Swap + filesystem rule (proprietarul panoului 2026-12-24): Trial client disk is
 # enlarged to 10GB, RAM ~2GB -> swap target 2GB when the disk safely allows.
 # Very small disk (<6GB): never force 2GB (that filled a 4.84GB Trial VPS to
 # 100%); use 512MB or warn lightweight. Larger/master machines: swap scales

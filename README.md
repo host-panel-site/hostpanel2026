@@ -2,7 +2,7 @@
 
 HostPanel is a self-hosted client hosting control panel for Ubuntu/Debian VPS servers. From one web dashboard you manage websites, domains, DNS, SSL, email, databases, files, backups, cron jobs and FTP — with Website Builder AI, an adaptive CMS, WordPress Audit & Repair, support tools and Muse AI integration through MCP.
 
-The panel interface is available in **Romanian and English (RO/EN)**, with an explicit language selector. The current verified stable panel release is **2.1.1.1004**. The installer in this repository is **2026-12-27.674** and downloads the current signed HostPanel package during installation or update.
+The panel interface is available in **Romanian and English (RO/EN)**, with an explicit language selector. The current published panel release is **2.1.1.1125**. The installer in this repository is **2026-12-30.676** and downloads the current signed HostPanel package during installation or update.
 
 **Website:** https://host-panel.online
 
@@ -30,7 +30,7 @@ The installer:
 Website Builder AI is the built-in route for creating a complete website from a prompt/chat workflow:
 
 - Romanian and English panel/builder experience;
-- explicit site-type choice: one-page website with admin, multipage website with admin, online shop, or portal;
+- explicit site-type choice: one-page website with admin, multipage website with admin, or online shop (portals were removed);
 - prompt-first creation, with optional example/old-site links for importing real business data and photos;
 - live preview while the site is being built;
 - saved/resumable projects;
@@ -44,13 +44,12 @@ Website Builder AI is the built-in route for creating a complete website from a 
 
 The builder includes separate galleries for:
 
-- **presentation websites** — 360 displayed models across 30 categories;
-- **online shops** — 99 displayed models across 15 categories;
-- **portals** — 54 displayed models across 18 categories.
+- **presentation websites** — 364 models;
+- **online shops** — 75 models.
 
-That is **513 displayed templates** in the verified gallery. Each gallery opens only its own site type. A chosen template is cloned and personalized while preserving its design and the requested site type.
+That is **439 templates** in the current gallery. Each gallery opens only its own site type. A chosen template is cloned and personalized while preserving its design and the requested site type. Client templates are not added to the public galleries.
 
-Template models include complete site structure rather than a single landing page: navigation, generated pages, Blog, Gallery where applicable, FAQ, legal pages, GDPR/cookie consent, contact/map/form and footer. Shops include catalog/product/cart/checkout-demo/account flows; portals include listings, search/filters, details, favorites, publishing flow and dashboard concepts.
+Template models include complete site structure rather than a single landing page: navigation, generated pages, Blog, Gallery where applicable, FAQ, legal pages, GDPR/cookie consent, contact/map/form and footer. Shops include catalog, own SEO product pages, cart, client account, checkout, order dashboard and admin/client order emails. Presentation CMS sites never include a shop catalog/cart/checkout.
 
 > RO/EN support is built into the panel and builder. A final hardcoded sentence-by-sentence English pass for every template interior is being verified separately, so this README does not claim that every template sentence is already final in English.
 
@@ -69,15 +68,14 @@ The CMS adapts to the chosen template instead of forcing the template into a gen
 - edits saved in admin are reflected on the public website;
 - admin access from the builder preview and from the published site's `/admin/` route.
 
-### Shop and portal CMS dashboards
+### Shop dashboard
 
-Online shops and portals have dedicated RO/EN administration dashboards:
+Online shops have a dedicated RO/EN administration dashboard:
 
 - shop products, categories, orders, customers/users, coupons, delivery, pages, Blog, theme, integrations, emails, reports, settings and journal;
-- portal listings, categories, users, messages, packages, pages, Blog, theme, integrations, emails, reports, settings and journal;
 - dashboard cards/graphs, recent activity and operational summaries;
 - seed data, colors, font and logo taken from the chosen template;
-- product/listing changes reflected on the storefront/portal frontend.
+- product changes reflected on the storefront frontend; compact dashboard lists expand on click, with photo upload boxes for editable images.
 
 ## Websites, domains, DNS and SSL
 
@@ -87,7 +85,8 @@ Online shops and portals have dedicated RO/EN administration dashboards:
 - A/www, MX, SPF, DKIM and DMARC records;
 - automatic Let's Encrypt SSL certificates and renewal;
 - SSL for website, `mail.` and `webmail.` hostnames where applicable;
-- uptime/status checks and SSL expiry visibility.
+- uptime/status checks and SSL expiry visibility;
+- client DNS zones are included in the nameserver catalog sync, so secondary nameservers receive new client zones automatically.
 
 ## Email
 
@@ -116,14 +115,15 @@ Online shops and portals have dedicated RO/EN administration dashboards:
 - vulnerability information through Wordfence data with your own API key;
 - repair directly on the site, with quarantine and post-repair verification;
 - sensitive actions, such as XML-RPC disabling and major upgrades, require separate confirmation;
-- audit results grouped by severity with repair actions where safe.
+- audit results grouped by severity with repair actions where safe;
+- no mandatory backup before repair: direct repair with quarantine, post-repair verification and 7-day retention.
 
 ## Support in Romanian and English
 
 - Live support and support tickets inside the panel;
 - support email handling through the same assistance flow;
 - answers in the client's language, Romanian or English;
-- step-by-step help for Website Builder, CMS, shops, portals and panel functions;
+- step-by-step help for Website Builder, CMS, shops and panel functions;
 - escalation for prices, manual payments, negotiations, signings, security/credential matters and other decisions that need the owner.
 
 ## Muse AI integration through MCP
