@@ -2,7 +2,7 @@
 
 HostPanel is a self-hosted client hosting control panel for Ubuntu/Debian VPS servers. From one web dashboard you manage websites, domains, DNS, SSL, email, databases, files, backups, cron jobs and FTP — with Website Builder AI, an adaptive CMS, WordPress Audit & Repair, support tools and Muse AI integration through MCP.
 
-The panel interface is available in **Romanian and English (RO/EN)**, with an explicit language selector. The current published panel release is **2.1.1.1125**. The installer in this repository is **2026-12-30.676** and downloads the current signed HostPanel package during installation or update.
+The panel interface is available in **Romanian and English (RO/EN)**, with an explicit language selector. The current published panel release is **2.1.1.1153 stable**. The installer in this repository is **2027-01-02.680** and downloads the current signed HostPanel package during installation or update.
 
 **Website:** https://host-panel.online
 
@@ -44,10 +44,10 @@ Website Builder AI is the built-in route for creating a complete website from a 
 
 The builder includes separate galleries for:
 
-- **presentation websites** — 364 models;
+- **presentation websites** — 365 models;
 - **online shops** — 75 models.
 
-That is **439 templates** in the current gallery. Each gallery opens only its own site type. A chosen template is cloned and personalized while preserving its design and the requested site type. Client templates are not added to the public galleries.
+That is **440 templates** in the current gallery. Each gallery opens only its own site type. A chosen template is cloned and personalized while preserving its design and the requested site type. Client templates are not added to the public galleries.
 
 Template models include complete site structure rather than a single landing page: navigation, generated pages, Blog, Gallery where applicable, FAQ, legal pages, GDPR/cookie consent, contact/map/form and footer. Shops include catalog, own SEO product pages, cart, client account, checkout, order dashboard and admin/client order emails. Presentation CMS sites never include a shop catalog/cart/checkout.
 
@@ -137,15 +137,20 @@ HostPanel includes an MCP server so a Muse agent can help administer the client'
 - secure one-time claim flow for delivering a permanent scoped token to the owner for entry into the agent's secure connection form;
 - mail tools for reading inboxes and sending/replying from panel mailboxes where the token scope allows it;
 - per-file write locks, atomic writes and a serialized publish queue for safer concurrent work;
-- MCP rate limiting configured for normal multi-agent panel use.
+- MCP rate limiting configured for normal multi-agent panel use;
+- 244 owner-level MCP tools, isolated per installation, including Ranking Checker, SEO Audit GSC + Bing and AEO/GEO tools for the owner's own Muse.
 
 Secrets are generated and stored server-side. They are not included in this repository or in the public installer.
 
-## Google Search Console, Bing, SEO and uptime
+## Google Search Console, Bing, Ranking, SEO Audit, AEO/GEO and uptime
 
-- Dedicated Tools cards for Google Search Console and Bing Webmaster Tools;
-- clicks, impressions, CTR, position, queries, pages, sitemaps and indexing information;
-- connect your own Google/Bing accounts from Settings; credentials stay server-side and each installation sees only its own properties;
+- Combined Google Search Console & Bing Webmaster Tools card, plus dedicated Ranking Checker, SEO Audit GSC + Bing and AEO/GEO + Monthly Report Tools cards;
+- clicks, impressions, CTR, position, queries, pages, sitemaps, crawl and indexing information;
+- connect your own Google/Bing accounts from Settings by OAuth or Bing API key; Settings and Help show the personalized Bing OAuth Redirect URI for your own panel domain, with a copy button; credentials stay server-side and each installation sees only its own properties;
+- Ranking Checker uses official GSC/Bing average position first and a Muse SERP top 50 snapshot only when official data is missing or competitors are requested; the server calculates position from submitted evidence, with history, trends, weekly scheduling and email reports;
+- SEO Audit GSC + Bing scans one site or all hosted sites in the background with live progress, isolated per-site errors, safe automatic repairs, weekly internal scheduling and a monthly found/repaired/remaining report inside the Audit Ranking email;
+- AEO/GEO scans `llms.txt`, schema, direct answers, AI robots policy, canonical and sitemap first, then applies safe repairs from real site data; editorial, prices and testimonials need owner acceptance; AI visibility is observed by the owner's Muse without position/citation promises;
+- Owner AEO/GEO data in Settings (name, company, area, hours, social profiles and official websites) is isolated per installation and used for sameAs, author, area/hours and `llms.txt`; a fresh client installation starts empty;
 - hosted-site scanning for technical SEO, sitemap/robots, canonical, SSL and broken-link problems;
 - safe technical SEO repairs with backup, live verification, sitemap/IndexNow update and an admin email report;
 - impactful changes ask for acceptance first;

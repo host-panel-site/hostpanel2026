@@ -8,10 +8,15 @@
 #   It includes Website Builder AI (one-page with admin, multipage with admin,
 #   or online shop — no portals), an adaptive presentation CMS, a dedicated
 #   online-shop dashboard, WordPress Audit & Repair, support tickets/live help,
-#   Google Search Console/Bing tools, site scanning, uptime monitoring and
-#   Muse AI integration through scoped, revocable MCP tokens.
-#   Current template gallery: 439 models (75 online shops + 364 presentation/
-#   fixed websites). A chosen template is cloned and personalized; client
+#   Google Search Console/Bing (OAuth/API key, personalized Redirect URI help),
+#   Ranking Checker (official GSC/Bing first, Muse SERP top 50 snapshot),
+#   SEO Audit GSC + Bing and AEO/GEO + monthly report Tools cards with
+#   background scans, live progress, safe automatic repairs and owner data
+#   settings, site scanning, uptime monitoring and Muse AI integration
+#   through scoped, revocable MCP tokens (244 owner-level tools).
+#   Current panel release: 2.1.1.1153 stable. Template gallery: 440 models
+#   (75 online shops + 365 presentation/fixed websites). A chosen template
+#   is cloned and personalized; client
 #   templates are not added to the public galleries.
 #
 # What this installer does:
@@ -44,7 +49,7 @@
 #   HOSTPANEL_NONINTERACTIVE=1 for automated installs.
 set -euo pipefail
 
-INSTALLER_VERSION="2026-12-30.676"
+INSTALLER_VERSION="2027-01-02.680" # HostPanel 2.1.1.1153: Bing/Ranking/SEO Audit/AEO-GEO/Date proprietar/MCP, galerie 440
 
 # ---------------- configuration ----------------
 PACKAGE_URL="${HOSTPANEL_PACKAGE_URL:-https://panel.host-panel.site/install/hostpanel-v3.tar.gz}"
@@ -546,6 +551,10 @@ configure_firewall() {
   ufw allow 443/tcp >/dev/null 2>&1 || true
   # Panel tools (token-protected; installed locally by the panel for paid plans)
   for tp in 4000 4001 4002 5000 5500 6002 6003 6004; do ufw allow $tp/tcp >/dev/null 2>&1 || true; done
+  # hpRanking2027: Ranking Checker date per instalatie, in afara pachetului
+  # (6003 asculta doar pe 127.0.0.1; fara search-proxy 6010, fara extensie).
+  mkdir -p /var/lib/hostpanel/ranking /var/lib/hostpanel/seo-audit /var/lib/hostpanel/aeo-geo
+  chmod 700 /var/lib/hostpanel/ranking /var/lib/hostpanel/seo-audit /var/lib/hostpanel/aeo-geo 2>/dev/null || true
   if [ "$ENABLE_BIND" = "1" ]; then
     ufw allow 53/tcp >/dev/null 2>&1 || true
     ufw allow 53/udp >/dev/null 2>&1 || true
@@ -887,17 +896,53 @@ deploy_package() { # tarball target_dir
 
 # ---------------- hardened service configuration ----------------
 configure_logrotate_journald() {
-  # HP671: plafoane de disc de la instalare — logrotate maxsize + jurnal plafonat.
+  # hpLogrotateCanonical2027: single canonical logrotate file (master+client).
+  # Legacy duplicates (hostpanel-pm2, hostpanel-www-logs, www-logs and backup
+  # copies inside /etc/logrotate.d, e.g. *.bak-*) made logrotate.service fail
+  # with "duplicate log entry"; move them out (kept in backups for rollback).
+  local lr_backup_dir=""
+  local lr_f lr_name
+  for lr_f in /etc/logrotate.d/hostpanel /etc/logrotate.d/hostpanel-pm2 /etc/logrotate.d/hostpanel-www-logs /etc/logrotate.d/www-logs /etc/logrotate.d/*.bak /etc/logrotate.d/*.bak-* /etc/logrotate.d/*.backup /etc/logrotate.d/*.backup-*; do
+    [ -f "$lr_f" ] || continue
+    lr_name=$(basename "$lr_f")
+    case "$lr_name" in
+      hostpanel|hostpanel-pm2|hostpanel-www-logs|www-logs) ;;
+      *) grep -qE '/root/\.pm2|/var/www/\*/logs|/var/log/hostpanel' "$lr_f" 2>/dev/null || continue ;;
+    esac
+    if [ -z "$lr_backup_dir" ]; then
+      lr_backup_dir="/opt/hostpanel/backups/logrotate-legacy-$(date +%Y%m%d%H%M%S)"
+      mkdir -p "$lr_backup_dir" 2>/dev/null || lr_backup_dir=""
+    fi
+    [ -n "$lr_backup_dir" ] && mv "$lr_f" "$lr_backup_dir/$lr_name" 2>/dev/null || true
+  done
   cat > /etc/logrotate.d/hostpanel <<'LR'
-/root/.pm2/logs/*.log /var/log/hostpanel/*.log /var/log/hostpanel-system-logs.log {
-    size 20M
-    rotate 5
+# HostPanel log rotation (managed; single canonical file - do not duplicate)
+# hpLogrotateCanonical2027
+/root/.pm2/logs/*.log /root/.pm2/pm2.log /var/log/hostpanel/*.log /var/log/hostpanel-system-logs.log {
+    daily
+    maxsize 20M
+    rotate 7
     compress
     missingok
     notifempty
     copytruncate
+    su root root
+}
+/var/www/*/logs/*.log {
+    daily
+    maxsize 100M
+    rotate 7
+    compress
+    missingok
+    notifempty
+    copytruncate
+    su root root
 }
 LR
+  chmod 644 /etc/logrotate.d/hostpanel 2>/dev/null || true
+  if command -v logrotate >/dev/null 2>&1; then
+    logrotate --debug /etc/logrotate.conf > /var/log/hostpanel-logrotate-debug.log 2>&1 || true
+  fi
   printf '#!/bin/sh\n/usr/sbin/logrotate /etc/logrotate.conf >/dev/null 2>&1\n' > /etc/cron.hourly/logrotate-hostpanel
   chmod +x /etc/cron.hourly/logrotate-hostpanel
   mkdir -p /etc/systemd/journald.conf.d
